@@ -3,6 +3,15 @@ name = "nv-demo"
 version = "0.1.0"
 description = "POC scaffold for a Flink + NVIDIA real-time video commentary demo."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 keywords = ["demo", "flink", "nvidia", "streaming", "tts", "video"]
-dependencies = []
+dependencies = [
+    "apache-flink==1.20.3",
+    "setuptools<81",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.0"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

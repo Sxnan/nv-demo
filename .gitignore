@@ -39,3 +39,6 @@ pip-wheel-metadata/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Local git worktrees
+.worktrees/

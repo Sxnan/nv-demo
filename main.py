@@ -1,5 +1,4 @@
-def main():
-    print("Hello from nv-demo!")
+from nv_demo.job import main
 
 
 if __name__ == "__main__":
