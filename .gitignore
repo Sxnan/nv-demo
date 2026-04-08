@@ -46,3 +46,4 @@ misc/
 
 # Video files
 *.mp4
+.env

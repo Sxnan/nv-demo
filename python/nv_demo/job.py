@@ -3,6 +3,12 @@ from pyflink.table import DataTypes, StreamTableEnvironment
 from pyflink.table.expressions import col, call
 from pyflink.table.udf import udf, udtf
 
+from flink_agents.api.execution_environment import AgentsExecutionEnvironment
+from flink_agents.api.resource import ResourceType
+
+from nv_demo.commentary import generate_commentary
+from nv_demo.commentary.config import LLM_CONNECTION, CommentaryConfig
+
 
 # ── UDF declarations ──────────────────────────────────────────────────────────
 
@@ -11,9 +17,6 @@ def extract_frames_udtf(video_bytes): ...  # yields (frame_seq, frame_offset_ms,
 
 @udf(result_type=DataTypes.BYTES())
 def compress_frame_udf(frame_bytes): ...
-
-@udf(result_type=DataTypes.STRING(), func_type="async")
-async def generate_commentary_udf(segment_id, segment_start_ts, segment_end_ts, frames): ...
 
 @udf(result_type=DataTypes.BYTES(), func_type="async")
 async def synthesize_audio_udf(commentary_script): ...
@@ -27,6 +30,15 @@ def encode_segment_udf(video_bytes, original_audio_bytes, generated_audio_bytes)
 def main() -> None:
     env = StreamExecutionEnvironment.get_execution_environment()
     t_env = StreamTableEnvironment.create(env)
+
+    # Build commentary config and register LLM connection
+    commentary_config = CommentaryConfig.from_env()
+    agents_env = AgentsExecutionEnvironment.get_execution_environment(env, t_env=t_env)
+    agents_env.add_resource(
+        LLM_CONNECTION,
+        ResourceType.CHAT_MODEL_CONNECTION,
+        commentary_config.connection_descriptor(),
+    )
 
     # ── Source ────────────────────────────────────────────────────────────────
 
@@ -83,18 +95,7 @@ def main() -> None:
 
     # ── Generate commentary ───────────────────────────────────────────────────
 
-    agent_outputs = (
-        agent_inputs
-        .add_columns(
-            generate_commentary_udf(
-                col("segment_id"),
-                col("segment_start_ts"),
-                col("segment_end_ts"),
-                col("frames"),
-            ).alias("commentary_script")
-        )
-        .select(col("segment_id"), col("segment_start_ts"), col("segment_end_ts"), col("commentary_script"))
-    )
+    agent_outputs = generate_commentary(agents_env, agent_inputs, commentary_config)
 
     # ── Synthesize audio ──────────────────────────────────────────────────────
 
