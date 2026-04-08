@@ -42,3 +42,7 @@ Thumbs.db
 
 # Local git worktrees
 .worktrees/
+misc/
+
+# Video files
+*.mp4
