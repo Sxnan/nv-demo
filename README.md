@@ -85,25 +85,81 @@ Flink agent 负责生成解说词。
 - 输出生成的解说音频
 - 保留 segment 上下文，供后续对齐和编码使用
 
-### 7. `encode_inputs`
+### 7. `mux_inputs`
 
-该阶段把原始视频片段和生成的解说音频做对齐，得到编码入参。
+该阶段把原始视频片段和生成的解说音频做对齐，得到合轨入参。
 
 职责：
 
 - 按 `segment_id` 对 `source_segments` 和 `narration_audio` 做 join
-- 产出编码阶段需要的完整输入资产
+- 产成合轨阶段需要的完整输入资产
 - 避免在其他阶段再引入额外双流 join
+
+**设计模式：延迟回连**
+
+此阶段采用"延迟回连"模式：
+- `source_segments` 从开始就保留 `video_bytes`
+- 中间算子（抽帧、压缩、生成解说、语音合成）不传递 `video_bytes`，只传递 `segment_id` 和轻量数据
+- `narration_audio` 只包含 `segment_id` + `generated_audio_bytes`
+- 通过 join 重新获取 `video_bytes`，避免在中间算子间传递大量视频数据
+
+在流模式下，由于 `segment_id` 是唯一键，Regular Join 的 state 大小可控（每个 segment_id 最多存两条记录）。
 
 ### 8. `encoded_segments`
 
-编码阶段输出最终可以写入 sink 的视频片段。
+合轨阶段将视频和音频合并，输出最终可以写入 sink 的视频片段。
 
 职责：
 
-- 消费编码入参
-- 输出最终编码后的媒体字节
+- 消费视频字节和音频字节
+- 输出合轨后的媒体字节
 - 保留 sink 需要的片段上下文字段
+
+**实现状态**：已实现 `mux_video_audio_udf`，基于 PyNvVideoCodec 进行视频音频合轨。
+
+#### Mux UDF 使用方式
+
+```python
+from operators.mux_udf import MuxConfig, create_mux_video_audio_udf
+
+# 配置合轨参数
+mux_config = MuxConfig(
+    output_format="mp4"  # 可选：输出容器格式，默认 mp4
+)
+
+# 创建UDF
+mux_video_audio_udf = create_mux_video_audio_udf(mux_config)
+```
+
+#### 环境要求
+
+合轨 UDF 依赖 NVIDIA GPU 环境，需要安装：
+
+1. NVIDIA GPU 驱动
+2. CUDA Toolkit
+3. PyNvVideoCodec 库
+
+安装 PyNvVideoCodec:
+```bash
+pip install PyNvVideoCodec
+```
+
+#### Mux 示例程序
+
+项目提供了独立的合轨示例程序 `examples/mux_example.py`：
+
+```bash
+# 运行示例
+cd python
+uv run python -m examples.mux_example <video_file> <audio_file> [output_file]
+```
+
+示例：
+```bash
+uv run python -m examples.mux_example demo/input/video.mp4 demo/input/audio.wav output.mp4
+```
+
+示例程序会将合轨后的视频保存到 `output/` 目录下。
 
 ## Schema
 
@@ -170,14 +226,13 @@ segment_end_ts TIMESTAMP_LTZ(3),
 generated_audio_bytes BYTES
 ```
 
-### `encode_inputs`
+### `mux_inputs`
 
 ```sql
 segment_id STRING,
 segment_start_ts TIMESTAMP_LTZ(3),
 segment_end_ts TIMESTAMP_LTZ(3),
 video_bytes BYTES,
-original_audio_bytes BYTES,
 generated_audio_bytes BYTES
 ```
 
@@ -192,7 +247,7 @@ encoded_video_bytes BYTES
 
 ## 当前仓库
 
-当前仓库还是一个 POC 骨架，后续会逐步补齐 source、视频预处理、解说生成、TTS 和音视频合成链路。
+当前仓库已实现视频音频合轨功能，其他模块仍为 POC 骨架。
 
 ```bash
 uv sync

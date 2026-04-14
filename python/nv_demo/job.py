@@ -8,6 +8,7 @@ from flink_agents.api.resource import ResourceType
 
 from nv_demo.commentary import generate_commentary
 from nv_demo.commentary.config import LLM_CONNECTION, CommentaryConfig
+from operators.mux_udf import MuxConfig, create_mux_video_audio_udf
 
 
 # ── UDF declarations ──────────────────────────────────────────────────────────
@@ -20,9 +21,6 @@ def compress_frame_udf(frame_bytes): ...
 
 @udf(result_type=DataTypes.BYTES(), func_type="async")
 async def synthesize_audio_udf(commentary_script): ...
-
-@udf(result_type=DataTypes.BYTES())
-def encode_segment_udf(video_bytes, original_audio_bytes, generated_audio_bytes): ...
 
 
 # ── main ──────────────────────────────────────────────────────────────────────
@@ -39,6 +37,13 @@ def main() -> None:
         ResourceType.CHAT_MODEL_CONNECTION,
         commentary_config.connection_descriptor(),
     )
+    
+    # ── Mux Configuration ─────────────────────────────────────────────────────
+
+    mux_config = MuxConfig(
+        output_format="mp4"
+    )
+    mux_video_audio_udf = create_mux_video_audio_udf(mux_config)
 
     # ── Source ────────────────────────────────────────────────────────────────
 
@@ -107,7 +112,7 @@ def main() -> None:
 
     # ── Join source + narration audio ─────────────────────────────────────────
 
-    encode_inputs = (
+    mux_inputs = (
         source_segments
         .join(
             narration_audio.rename_columns(col("segment_id").alias("_segment_id")),
@@ -115,18 +120,17 @@ def main() -> None:
         )
         .select(
             col("segment_id"), col("segment_start_ts"), col("segment_end_ts"),
-            col("video_bytes"), col("original_audio_bytes"), col("generated_audio_bytes"),
+            col("video_bytes"), col("generated_audio_bytes"),
         )
     )
 
-    # ── Encode segments ───────────────────────────────────────────────────────
+    # ── Mux video and audio ───────────────────────────────────────────────────
 
     encoded_segments = (
-        encode_inputs
+        mux_inputs
         .add_columns(
-            encode_segment_udf(
+            mux_video_audio_udf(
                 col("video_bytes"),
-                col("original_audio_bytes"),
                 col("generated_audio_bytes"),
             ).alias("encoded_video_bytes")
         )

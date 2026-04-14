@@ -10,6 +10,7 @@ dependencies = [
     "setuptools<81",
     "flink-agents-inner",
     "pillow>=12.2.0",
+    "PyNvVideoCodec",
 ]
 
 [dependency-groups]
