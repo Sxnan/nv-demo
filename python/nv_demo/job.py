@@ -1,32 +1,130 @@
+import base64
+import ctypes
+import json
 import os
+import sys
+import time
 
 from pyflink.datastream import StreamExecutionEnvironment
 from pyflink.table import DataTypes, StreamTableEnvironment
-from pyflink.table.expressions import col, call
-from pyflink.table.udf import udf, udtf
+from pyflink.table.expressions import col
+from pyflink.table.udf import udf, ScalarFunction
 
 from flink_agents.api.execution_environment import AgentsExecutionEnvironment
 from flink_agents.api.resource import ResourceType
 
+from frame_extract.common.config import ExtractionConfig
+from frame_extract.common.extractor import FrameExtractor
+
 from nv_demo.commentary import generate_commentary
 from nv_demo.commentary.config import LLM_CONNECTION, CommentaryConfig
-from operators.mux_udf import MuxConfig, create_mux_video_audio_udf
-from operators.tts_udf import TTSConfig, create_synthesize_audio_udf
+from nv_demo.tts_udf import TTSConfig, create_synthesize_audio_udf
+from nv_demo.mux_udf import MuxConfig, create_mux_video_audio_udf
+from nv_demo.log_commentary_udf import create_log_commentary_udf
+from nv_demo.timing import log_timing
 
 
 # ── UDF declarations ──────────────────────────────────────────────────────────
 
-@udtf(result_types=[DataTypes.INT(), DataTypes.BIGINT(), DataTypes.BYTES()])
-def extract_frames_udtf(video_bytes): ...  # yields (frame_seq, frame_offset_ms, frame_bytes)
 
-@udf(result_type=DataTypes.BYTES())
-def compress_frame_udf(frame_bytes): ...
+class _ExtractAndCollectUDF(ScalarFunction):
+    """Extract frames from video bytes, compress to JPEG, return as array.
+
+    Replaces the separate extract_frames_udtf → compress_frame_udf →
+    make_frame_record → group_by + COLLECT pipeline with a single scalar UDF.
+    This keeps the stream append-only (1 row in → 1 row out), avoiding the
+    changelog stream that group_by produces in streaming mode.
+    """
+
+    def __init__(self, config: ExtractionConfig, timing_log_path: str):
+        self._config = config
+        self._timing_log_path = timing_log_path
+        self._extractor = None
+
+    def open(self, function_context):
+        from frame_extract.common.extractor import _decode_pipeline_streaming, _chain_pipeline
+        self._decode = _decode_pipeline_streaming
+        self._chain = _chain_pipeline
+        self._extractor = FrameExtractor(self._config)
+        # Save CUDA context handle so we can re-bind it on thread switches.
+        # Beam Python worker may process different bundles on different threads,
+        # but CUDA contexts are thread-local. Without re-binding, decode on a
+        # new thread sees ctx=NULL and segfaults.
+        self._cuda = None
+        self._cuda_ctx = None
+        try:
+            self._cuda = ctypes.CDLL("libcuda.so")
+            ctx = ctypes.c_void_p()
+            self._cuda.cuCtxGetCurrent(ctypes.byref(ctx))
+            if ctx.value:
+                self._cuda_ctx = ctx
+        except Exception:
+            pass
+
+    def eval(self, segment_id, video_bytes):
+        if not video_bytes:
+            return "[]"
+
+        # Re-bind CUDA context to current thread (may have changed between bundles)
+        if self._cuda and self._cuda_ctx:
+            self._cuda.cuCtxSetCurrent(self._cuda_ctx)
+
+        # Stage 1: decode (GPU video decode + frame extraction)
+        t0 = time.perf_counter()
+        decode_result = self._decode(video_bytes, self._config)
+        log_timing(segment_id, "decode", time.perf_counter() - t0, self._timing_log_path)
+
+        # Stage 2: compress (JPEG encoding)
+        t0 = time.perf_counter()
+        result = self._chain(decode_result, self._config, encoder=self._extractor._compressor.encoder)
+        log_timing(segment_id, "compress", time.perf_counter() - t0, self._timing_log_path)
+
+        frames_json = json.dumps([
+            {"frame_seq": frame.index,
+             "frame_offset_ms": int(frame.timestamp_ms),
+             "frame_bytes": base64.b64encode(frame.jpeg_bytes).decode()}
+            for frame in result.frames
+        ])
+
+        return frames_json
+
+    def close(self):
+        if self._extractor:
+            self._extractor.close()
+
+
+def _make_extract_and_collect_udf(config: ExtractionConfig, timing_log_path: str):
+    return udf(_ExtractAndCollectUDF(config, timing_log_path), result_type=DataTypes.STRING())
+
 
 # ── main ──────────────────────────────────────────────────────────────────────
 
 def main() -> None:
     env = StreamExecutionEnvironment.get_execution_environment()
     t_env = StreamTableEnvironment.create(env)
+
+    # Ensure Flink workers use the same Python interpreter (venv-aware).
+    t_env.get_config().set("python.client.executable", sys.executable)
+    t_env.get_config().set("python.executable", sys.executable)
+
+    # uv's standalone Python embeds '/install' as sys.prefix in libpython,
+    # which breaks pemja (JVM-embedded Python) because it can't find the
+    # standard library.  Setting PYTHONHOME to the real install directory
+    # fixes the prefix resolution.
+    _python_home = os.path.dirname(os.path.dirname(os.path.realpath(sys.executable)))
+    if not os.environ.get("PYTHONHOME"):
+        os.environ["PYTHONHOME"] = _python_home
+
+    # ── Add connector JAR to classpath ────────────────────────────────────────
+
+    _project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    connector_jar = os.getenv(
+        "NV_CONNECTOR_JAR",
+        os.path.join(_project_root, "java", "target", "ververica-connector-mediastream-0.0.1.jar"),
+    )
+    if not os.path.isfile(connector_jar):
+        raise FileNotFoundError(f"Connector JAR not found: {connector_jar}")
+    env.add_jars(f"file://{connector_jar}")
 
     # Build commentary config and register LLM connection
     commentary_config = CommentaryConfig.from_env()
@@ -37,86 +135,118 @@ def main() -> None:
         commentary_config.connection_descriptor(),
     )
 
-    # ── TTS Configuration ─────────────────────────────────────────────────────
+    # ── Frame extraction + collection UDF ──────────────────────────────────────
+
+    extraction_config = ExtractionConfig(
+        gpu_id=int(os.getenv("NV_FRAME_GPU_ID", "-1")),
+        strategy="uniform_fps",
+        sample_fps=float(os.getenv("NV_FRAME_SAMPLE_FPS", "2.0")),
+    )
+    timing_log_path = os.getenv("NV_TIMING_LOG_PATH", "output/timing_log.jsonl")
+
+    extract_and_collect_udf = _make_extract_and_collect_udf(extraction_config, timing_log_path)
+
+    # ── TTS UDF ───────────────────────────────────────────────────────────────
 
     tts_config = TTSConfig(
-        model="qwen3-tts-flash",
-        voice="Peter",
-        api_key=os.getenv("BAILIAN_APIKEY"),  # 或直接指定: "sk-xxx"
-        language_type="Chinese",
+        model=os.getenv("NV_TTS_MODEL", "qwen3-tts-flash"),
+        voice=os.getenv("NV_TTS_VOICE", "Peter"),
+        api_key=os.getenv("BAILIAN_APIKEY"),
+        timing_log_path=timing_log_path,
     )
     synthesize_audio_udf = create_synthesize_audio_udf(tts_config)
-    
-    # ── Mux Configuration ─────────────────────────────────────────────────────
 
-    mux_config = MuxConfig(
-        output_format="mp4"
-    )
+    # ── Mux UDF ───────────────────────────────────────────────────────────────
+
+    mux_config = MuxConfig(timing_log_path=timing_log_path)
     mux_video_audio_udf = create_mux_video_audio_udf(mux_config)
+
+    # ── Commentary logging UDF ────────────────────────────────────────────────
+    commentary_log_path = os.getenv("NV_COMMENTARY_LOG_PATH", "output/commentary_log.jsonl")
+    log_commentary_udf = create_log_commentary_udf(commentary_log_path)
 
     # ── Source ────────────────────────────────────────────────────────────────
 
-    t_env.execute_sql("""
+    source_url = os.environ.get("NV_SOURCE_URL")
+    if not source_url:
+        raise EnvironmentError(
+            "NV_SOURCE_URL must be set to the HLS stream URL (e.g. http://host/stream.m3u8)"
+        )
+    if "'" in source_url:
+        raise ValueError(f"NV_SOURCE_URL must not contain single quotes: {source_url!r}")
+    clip_duration = os.getenv("NV_CLIP_DURATION", "10 s")
+
+    t_env.execute_sql(f"""
         CREATE TABLE source_segments (
-            segment_id          STRING,
-            segment_start_ts    TIMESTAMP_LTZ(3),
-            segment_end_ts      TIMESTAMP_LTZ(3),
-            video_bytes         BYTES,
+            segment_id           STRING,
+            segment_start_ts     TIMESTAMP_LTZ(3),
+            segment_end_ts       TIMESTAMP_LTZ(3),
+            video_bytes          BYTES,
             original_audio_bytes BYTES
-        ) WITH ( 'connector' = '...' )
+        ) WITH (
+            'connector'     = 'mediastream',
+            'source.url'    = '{source_url}',
+            'clip.duration' = '{clip_duration}'
+        )
     """)
 
     source_segments = t_env.from_path("source_segments")
 
-    # ── Extract frames ────────────────────────────────────────────────────────
+    # ── Sink ──────────────────────────────────────────────────────────────────
 
-    extracted_frames = (
-        source_segments
-        .join_lateral(
-            extract_frames_udtf(col("video_bytes"))
-            .alias("frame_seq", "frame_offset_ms", "frame_bytes")
+    sink_url = os.environ.get("NV_SINK_URL")
+    if not sink_url:
+        raise EnvironmentError(
+            "NV_SINK_URL must be set to the RTMP server URL (e.g. rtmp://host/live/stream)"
         )
-        .select(
-            col("segment_id"), col("segment_start_ts"), col("segment_end_ts"),
-            col("frame_seq"), col("frame_offset_ms"), col("frame_bytes"),
+    if "'" in sink_url:
+        raise ValueError(f"NV_SINK_URL must not contain single quotes: {sink_url!r}")
+
+    t_env.execute_sql(f"""
+        CREATE TABLE encoded_output (
+            segment_id          STRING,
+            segment_start_ts    TIMESTAMP_LTZ(3),
+            segment_end_ts      TIMESTAMP_LTZ(3),
+            encoded_video_bytes BYTES
+        ) WITH (
+            'connector' = 'mediastream',
+            'sink.url'  = '{sink_url}'
         )
-    )
+    """)
 
-    # ── Compress frames ───────────────────────────────────────────────────────
-
-    compressed_frames = (
-        extracted_frames
-        .add_columns(compress_frame_udf(col("frame_bytes")).alias("compressed_bytes"))
-        .select(
-            col("segment_id"), col("segment_start_ts"), col("segment_end_ts"),
-            col("frame_seq"), col("frame_offset_ms"),
-            col("compressed_bytes").alias("frame_bytes"),
-        )
-    )
-
-    # ── Build agent inputs (group frames back per segment) ────────────────────
+    # ── Extract, compress, and collect frames (single UDF, append-only) ───────
 
     agent_inputs = (
-        compressed_frames
-        .group_by(col("segment_id"), col("segment_start_ts"), col("segment_end_ts"))
+        source_segments
+        .add_columns(
+            extract_and_collect_udf(col("segment_id"), col("video_bytes")).alias("frames")
+        )
         .select(
             col("segment_id"),
-            col("segment_start_ts"),
-            col("segment_end_ts"),
-            call("COLLECT", col("frame_bytes")).alias("frames"),
+            col("segment_start_ts").cast(DataTypes.STRING()).alias("segment_start_ts"),
+            col("segment_end_ts").cast(DataTypes.STRING()).alias("segment_end_ts"),
+            col("frames"),
         )
     )
 
     # ── Generate commentary ───────────────────────────────────────────────────
 
-    agent_outputs = generate_commentary(agents_env, agent_inputs, commentary_config)
+    commentary_table = generate_commentary(agents_env, agent_inputs, commentary_config)
 
-    # ── Synthesize audio ──────────────────────────────────────────────────────
+    # ── Synthesize audio (with JSONL logging) ────────────────────────────────
+    # log_commentary_udf is a pass-through that writes to JSONL as a
+    # side-effect.  We nest it inside the TTS call so the optimizer cannot
+    # prune it (the TTS UDF consumes its return value directly).
 
     narration_audio = (
-        agent_outputs
-        .add_columns(synthesize_audio_udf(col("commentary_script")).alias("generated_audio_bytes"))
-        .select(col("segment_id"), col("segment_start_ts"), col("segment_end_ts"), col("generated_audio_bytes"))
+        commentary_table
+        .add_columns(
+            synthesize_audio_udf(
+                col("segment_id"),
+                log_commentary_udf(col("segment_id"), col("segment_start_ts"), col("commentary_script"))
+            ).alias("generated_audio_bytes")
+        )
+        .select(col("segment_id"), col("generated_audio_bytes"))
     )
 
     # ── Join source + narration audio ─────────────────────────────────────────
@@ -124,37 +254,41 @@ def main() -> None:
     mux_inputs = (
         source_segments
         .join(
-            narration_audio.rename_columns(col("segment_id").alias("_segment_id")),
+            narration_audio.rename_columns(
+                col("segment_id").alias("_segment_id")
+            ),
             col("segment_id") == col("_segment_id"),
         )
         .select(
-            col("segment_id"), col("segment_start_ts"), col("segment_end_ts"),
-            col("video_bytes"), col("generated_audio_bytes"),
+            col("segment_id"),
+            col("segment_start_ts"),
+            col("segment_end_ts"),
+            col("video_bytes"),
+            col("generated_audio_bytes"),
         )
     )
 
-    # ── Mux video and audio ───────────────────────────────────────────────────
+    # ── Mux video + audio ─────────────────────────────────────────────────────
 
     encoded_segments = (
         mux_inputs
         .add_columns(
             mux_video_audio_udf(
+                col("segment_id"),
                 col("video_bytes"),
                 col("generated_audio_bytes"),
             ).alias("encoded_video_bytes")
         )
-        .select(col("segment_id"), col("segment_start_ts"), col("segment_end_ts"), col("encoded_video_bytes"))
+        .select(
+            col("segment_id"),
+            col("segment_start_ts"),
+            col("segment_end_ts"),
+            col("encoded_video_bytes"),
+        )
     )
 
-    # ── Sink ──────────────────────────────────────────────────────────────────
+    # ── Write to RTMP sink ────────────────────────────────────────────────────
 
-    t_env.execute_sql("""
-        CREATE TABLE encoded_segments (
-            segment_id          STRING,
-            segment_start_ts    TIMESTAMP_LTZ(3),
-            segment_end_ts      TIMESTAMP_LTZ(3),
-            encoded_video_bytes BYTES
-        ) WITH ( 'connector' = '...' )
-    """)
-
-    encoded_segments.execute_insert("encoded_segments")
+    # Single sink instance to avoid multiple recorders writing the same stream.
+    env.set_parallelism(1)
+    encoded_segments.execute_insert("encoded_output").wait()

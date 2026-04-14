@@ -27,6 +27,8 @@ class CommentaryConfig:
     commentary_model: str
     max_description_history: int
     enable_thinking: bool
+    timing_log_path: str = ""
+    frame_desc_parallelism: int = 2
 
     @classmethod
     def from_env(cls) -> "CommentaryConfig":
@@ -53,6 +55,8 @@ class CommentaryConfig:
             commentary_model=os.getenv("NV_COMMENTARY_MODEL", _DEFAULT_MODEL),
             max_description_history=max_history,
             enable_thinking=enable_thinking,
+            timing_log_path=os.getenv("NV_TIMING_LOG_PATH", ""),
+            frame_desc_parallelism=int(os.getenv("NV_FRAME_DESC_PARALLELISM", "2")),
         )
 
     @property

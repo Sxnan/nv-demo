@@ -13,23 +13,12 @@ from pyflink.table.udf import udf
 from flink_agents.api.execution_environment import AgentsExecutionEnvironment
 
 from nv_demo.commentary.config import CommentaryConfig
-from nv_demo.commentary.frame_description_agent import BatchFrameDescriptionAgent
-from nv_demo.commentary.commentary_agent import CommentaryAgent
-from nv_demo.commentary.validation import validate_frame_descriptions
-
-
-# ── Schema for BatchFrameDescriptionAgent output ─────────────────────────────
-# frame_descriptions is JSON-serialized as STRING for Table compatibility.
-
-_DESC_ROW_TYPE = Types.ROW_NAMED(
-    ["segment_id", "segment_start_ts", "segment_end_ts", "frame_descriptions"],
-    [Types.STRING(), Types.STRING(), Types.STRING(), Types.STRING()],
-)
 
 
 @udf(result_type=DataTypes.STRING())
 def _validate_fds_udf(fds_json):
     """Apply cross-frame validation rules on JSON-serialized frame descriptions."""
+    from nv_demo.commentary.validation import validate_frame_descriptions
     fds = json.loads(fds_json)
     validated = validate_frame_descriptions(fds)
     return json.dumps(validated, ensure_ascii=False)
@@ -42,7 +31,7 @@ def generate_commentary(
 ) -> Table:
     """Transform a table of video segments into a table of commentary scripts.
 
-    Pipeline: BatchFrameDescriptionAgent → validate (Table UDF) → CommentaryAgent
+    Pipeline: frame_description UDF → validate UDF → CommentaryAgent
 
     Args:
         agents_env: flink-agents execution environment (LLM connection already registered).
@@ -55,23 +44,33 @@ def generate_commentary(
             segment_id (STRING), segment_start_ts (STRING),
             segment_end_ts (STRING), commentary_script (STRING).
     """
+    # Lazy imports to avoid pemja deadlock
+    from nv_demo.commentary.frame_description_udf import (
+        FrameDescriptionConfig, create_frame_description_udf,
+    )
+    from nv_demo.commentary.commentary_agent import CommentaryAgent
+
     t_env = agents_env.t_env
 
-    # Agent 1: frame descriptions (Table → DataStream → typed Row → Table)
-    desc_stream = (
-        agents_env
-        .from_table(source_table, key_selector=lambda x: x["segment_id"])
-        .apply(BatchFrameDescriptionAgent(config))
-        .to_datastream()
+    # ── Step 1: Frame descriptions (parallel VLM UDF) ─────────────────────
+    fd_config = FrameDescriptionConfig(
+        api_key=config.llm_api_key,
+        base_url=config.llm_base_url,
+        model=config.frame_desc_model,
+        additional_kwargs=config.model_additional_kwargs,
+        parallelism=config.frame_desc_parallelism,
+        timing_log_path=config.timing_log_path,
     )
-    desc_row_stream = desc_stream.map(
-        lambda s: Row(s["segment_id"], s["segment_start_ts"],
-                      s["segment_end_ts"], s["frame_descriptions"]),
-        output_type=_DESC_ROW_TYPE,
-    )
-    desc_table = t_env.from_data_stream(desc_row_stream)
+    frame_desc_udf = create_frame_description_udf(fd_config)
 
-    # Validation: Table UDF
+    desc_table = source_table.select(
+        col("segment_id"),
+        col("segment_start_ts"),
+        col("segment_end_ts"),
+        frame_desc_udf(col("segment_id"), col("frames")).alias("frame_descriptions"),
+    )
+
+    # ── Step 2: Validation UDF ────────────────────────────────────────────
     validated_table = desc_table.select(
         col("segment_id"),
         col("segment_start_ts"),
@@ -79,15 +78,14 @@ def generate_commentary(
         _validate_fds_udf(col("frame_descriptions")).alias("frame_descriptions"),
     )
 
-    # Agent 2: commentary (Table → DataStream)
+    # ── Step 3: Commentary (flink-agents) ─────────────────────────────────
     commentary_stream = (
         agents_env
-        .from_table(validated_table, key_selector=lambda x: x["segment_id"])
+        .from_table(validated_table, key_selector=lambda x: "stream")
         .apply(CommentaryAgent(config))
         .to_datastream()
     )
 
-    # Convert commentary output to Table
     commentary_row_stream = commentary_stream.map(
         lambda s: Row(s["segment_id"], s["segment_start_ts"],
                       s["segment_end_ts"], s["commentary_script"]),

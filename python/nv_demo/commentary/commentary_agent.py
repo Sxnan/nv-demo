@@ -14,6 +14,8 @@ from flink_agents.api.resource import ResourceDescriptor, ResourceName, Resource
 from flink_agents.api.runner_context import RunnerContext
 
 from nv_demo.commentary.config import LLM_CONNECTION, CommentaryConfig
+from nv_demo.timing import log_timing as _log_timing
+
 
 _COMMENTARY_MODEL = "commentary_model"
 
@@ -126,10 +128,14 @@ class CommentaryAgent(Agent):
                 additional_kwargs=config.model_additional_kwargs,
             ),
         )
-        self.add_action("generate", [InputEvent], self._generate)
-        self.add_action("collect", [ChatResponseEvent], self._collect)
+        self.add_action("generate", [InputEvent], CommentaryAgent._generate_action)
+        self.add_action(
+            "collect", [ChatResponseEvent],
+            CommentaryAgent._collect_action,
+            timing_log_path=config.timing_log_path,
+        )
 
-    def _generate(self, event: InputEvent, ctx: RunnerContext) -> None:
+    def _generate_action(event: InputEvent, ctx: RunnerContext) -> None:
         """Format timeline and send chat request."""
         segment = event.input
         ctx.short_term_memory.set("segment_id", segment["segment_id"])
@@ -149,23 +155,45 @@ class CommentaryAgent(Agent):
         timeline = _format_timeline(frame_descriptions)
         length_hint = f"\n\n本段视频时长约 {duration_s:.0f} 秒，请将解说词控制在 {char_min}-{char_max} 个中文字符之间（约 {target_chars} 字）。"
 
+        # Add previous commentary as context to avoid repetition
+        prev_scripts = ctx.short_term_memory.get("prev_scripts") or []
+        history_hint = ""
+        if prev_scripts:
+            history_text = "\n".join(f"- {s}" for s in prev_scripts)
+            history_hint = f"\n\n前几段已播出的解说词（不要重复这些内容）：\n{history_text}"
+
         messages = [
             ChatMessage(role=MessageRole.SYSTEM, content=_SYSTEM_PROMPT),
-            ChatMessage(role=MessageRole.USER, content=timeline + length_hint),
+            ChatMessage(role=MessageRole.USER, content=timeline + length_hint + history_hint),
         ]
         ctx.short_term_memory.set("req_sent_at", time.perf_counter())
         ctx.send_event(ChatRequestEvent(model=_COMMENTARY_MODEL, messages=messages))
 
-    def _collect(self, event: ChatResponseEvent, ctx: RunnerContext) -> None:
+    def _collect_action(event: ChatResponseEvent, ctx: RunnerContext) -> None:
         """Emit output with generated commentary."""
         call_latency = time.perf_counter() - ctx.short_term_memory.get("req_sent_at")
+        timing_log_path = ctx.get_action_config_value("timing_log_path")
+        _log_timing(
+            ctx.short_term_memory.get("segment_id"),
+            "commentary",
+            call_latency,
+            timing_log_path,
+        )
+        # Save commentary to history for next segment's context
+        commentary_script = event.response.content
+        prev_scripts = ctx.short_term_memory.get("prev_scripts") or []
+        prev_scripts.append(commentary_script)
+        if len(prev_scripts) > 5:
+            prev_scripts = prev_scripts[-5:]
+        ctx.short_term_memory.set("prev_scripts", prev_scripts)
+
         ctx.send_event(
             OutputEvent(
                 output={
                     "segment_id": ctx.short_term_memory.get("segment_id"),
                     "segment_start_ts": ctx.short_term_memory.get("segment_start_ts"),
                     "segment_end_ts": ctx.short_term_memory.get("segment_end_ts"),
-                    "commentary_script": event.response.content,
+                    "commentary_script": commentary_script,
                     "call_timing": {"latency_s": round(call_latency, 2)},
                 }
             )
