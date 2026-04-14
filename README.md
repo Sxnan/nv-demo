@@ -85,6 +85,53 @@ Flink agent 负责生成解说词。
 - 输出生成的解说音频
 - 保留 segment 上下文，供后续对齐和编码使用
 
+**实现状态**：已实现 `synthesize_audio_udf`，基于千问 TTS API 进行语音合成。
+
+#### TTS UDF 使用方式
+
+```python
+from operators.tts_udf import TTSConfig, create_synthesize_audio_udf
+
+# 配置TTS参数
+tts_config = TTSConfig(
+    model="qwen3-tts-flash",      # 必填：TTS模型名称
+    voice="Peter",                 # 必填：音色名称
+    api_key=os.getenv("BAILIAN_APIKEY"),  # 可选：默认从环境变量读取
+    language_type="Chinese",       # 可选：语言类型
+    instructions="把时长控制在接近但不超过5秒",  # 可选：指令控制
+)
+
+# 创建UDF
+synthesize_audio_udf = create_synthesize_audio_udf(tts_config)
+```
+
+#### TTSConfig 参数说明
+
+| 参数 | 必填/可选 | 说明 |
+|------|----------|------|
+| `model` | 必填 | TTS模型名称，如 `qwen3-tts-flash`、`qwen3-tts-instruct-flash` |
+| `voice` | 必填 | 音色名称，如 `Peter`、`Cherry` |
+| `api_key` | 可选 | 百炼API密钥，默认从 `BAILIAN_APIKEY` 环境变量读取 |
+| `base_url` | 可选 | API服务地址，默认北京地域 |
+| `language_type` | 可选 | 语言类型（建议与文本语种一致），不指定则自动检测 |
+| `instructions` | 可选 | 指令控制，仅配合 `qwen3-tts-instruct-flash` 模型使用 |
+| `download_timeout` | 可选 | 音频下载超时时间（秒），默认30 |
+
+#### TTS 示例程序
+
+项目提供了独立的 TTS 示例程序 `examples/tts_example.py`：
+
+```bash
+# 设置API Key
+export BAILIAN_APIKEY="你的百炼API密钥"
+
+# 运行示例
+cd python
+uv run python -m examples.tts_example
+```
+
+示例程序会将合成的音频保存到 `output/` 目录下。
+
 ### 7. `mux_inputs`
 
 该阶段把原始视频片段和生成的解说音频做对齐，得到合轨入参。

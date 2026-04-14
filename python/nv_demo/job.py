@@ -1,3 +1,5 @@
+import os
+
 from pyflink.datastream import StreamExecutionEnvironment
 from pyflink.table import DataTypes, StreamTableEnvironment
 from pyflink.table.expressions import col, call
@@ -9,6 +11,7 @@ from flink_agents.api.resource import ResourceType
 from nv_demo.commentary import generate_commentary
 from nv_demo.commentary.config import LLM_CONNECTION, CommentaryConfig
 from operators.mux_udf import MuxConfig, create_mux_video_audio_udf
+from operators.tts_udf import TTSConfig, create_synthesize_audio_udf
 
 
 # ── UDF declarations ──────────────────────────────────────────────────────────
@@ -18,10 +21,6 @@ def extract_frames_udtf(video_bytes): ...  # yields (frame_seq, frame_offset_ms,
 
 @udf(result_type=DataTypes.BYTES())
 def compress_frame_udf(frame_bytes): ...
-
-@udf(result_type=DataTypes.BYTES(), func_type="async")
-async def synthesize_audio_udf(commentary_script): ...
-
 
 # ── main ──────────────────────────────────────────────────────────────────────
 
@@ -37,6 +36,16 @@ def main() -> None:
         ResourceType.CHAT_MODEL_CONNECTION,
         commentary_config.connection_descriptor(),
     )
+
+    # ── TTS Configuration ─────────────────────────────────────────────────────
+
+    tts_config = TTSConfig(
+        model="qwen3-tts-flash",
+        voice="Peter",
+        api_key=os.getenv("BAILIAN_APIKEY"),  # 或直接指定: "sk-xxx"
+        language_type="Chinese",
+    )
+    synthesize_audio_udf = create_synthesize_audio_udf(tts_config)
     
     # ── Mux Configuration ─────────────────────────────────────────────────────
 

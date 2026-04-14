@@ -8,16 +8,14 @@ keywords = ["demo", "flink", "nvidia", "streaming", "tts", "video"]
 dependencies = [
     "apache-flink==1.20.3",
     "setuptools<81",
-    "flink-agents-inner",
     "pillow>=12.2.0",
     "PyNvVideoCodec",
+    "dashscope>=1.24.6",
+    "requests>=2.28.0",
 ]
 
 [dependency-groups]
 dev = ["pytest>=8.0"]
-
-[tool.uv.sources]
-flink-agents-inner = { path = "../../flink-agents/python", editable = true }
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
