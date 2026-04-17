@@ -1,0 +1,16 @@
+[project]
+name = "nv-frame-extract"
+version = "0.1.0"
+description = "GPU frame extraction and compression for video processing pipelines."
+requires-python = ">=3.10"
+dependencies = [
+    "apache-flink==1.20.3",
+    "setuptools<81",
+    "av>=13.0.0",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.0"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
