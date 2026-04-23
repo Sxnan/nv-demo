@@ -101,11 +101,23 @@ def _make_extract_and_collect_udf(config: ExtractionConfig, timing_log_path: str
 
 def main() -> None:
     env = StreamExecutionEnvironment.get_execution_environment()
+    # Set parallelism=1 globally BEFORE any operator is created.
+    # This ensures all operators (including flink-agents action-execute-operator)
+    # use parallelism=1. With parallelism>1 and constant key_selector, idle
+    # instances prevent the job from finishing on bounded sources.
+    env.set_parallelism(1)
     t_env = StreamTableEnvironment.create(env)
 
     # Ensure Flink workers use the same Python interpreter (venv-aware).
     t_env.get_config().set("python.client.executable", sys.executable)
     t_env.get_config().set("python.executable", sys.executable)
+
+    # Process one element at a time in Beam Python worker bundles.
+    # With the default large bundle size, the worker buffers many elements,
+    # which can cause deadlock with the agent's endInput/mailbox handling
+    # when processing bounded sources.
+    t_env.get_config().set("python.fn-execution.bundle.size", "1")
+    t_env.get_config().set("python.fn-execution.bundle.time", "1000")
 
     # uv's standalone Python embeds '/install' as sys.prefix in libpython,
     # which breaks pemja (JVM-embedded Python) because it can't find the
@@ -289,6 +301,4 @@ def main() -> None:
 
     # ── Write to RTMP sink ────────────────────────────────────────────────────
 
-    # Single sink instance to avoid multiple recorders writing the same stream.
-    env.set_parallelism(1)
     encoded_segments.execute_insert("encoded_output").wait()

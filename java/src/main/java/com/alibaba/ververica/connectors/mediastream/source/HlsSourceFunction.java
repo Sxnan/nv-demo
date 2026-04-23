@@ -104,9 +104,13 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
                             videoGopSize);
 
             Frame frame;
+            long frameCount = 0;
+            int clipCount = 0;
             while (isRunning && (frame = grabber.grab()) != null) {
+                frameCount++;
                 ClipData clipData = clipCollector.collect(frame);
                 if (clipData != null) {
+                    clipCount++;
                     // Initialize timestamp alignment on first clip
                     if (firstClipWallTimeMillis < 0) {
                         firstClipWallTimeMillis = Instant.now().toEpochMilli();
@@ -120,12 +124,23 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
                     synchronized (ctx.getCheckpointLock()) {
                         ctx.collect(rowData);
                     }
-                    LOG.debug(
-                            "Collected clip: start={}, end={}",
+                    LOG.info(
+                            "[HlsSource] Collected clip {}: start={}, end={}, frames_so_far={}",
+                            clipCount,
                             clipData.startTimestamp,
-                            clipData.endTimestamp);
+                            clipData.endTimestamp,
+                            frameCount);
                 }
             }
+
+            // Log why the loop exited
+            LOG.info(
+                    "[HlsSource] Grab loop exited: isRunning={}, total_frames={}, total_clips={}, grabber.getLengthInFrames={}, grabber.getTimestamp={}",
+                    isRunning,
+                    frameCount,
+                    clipCount,
+                    grabber.getLengthInFrames(),
+                    grabber.getTimestamp());
 
             // Collect any remaining data in the buffer
             ClipData finalClip = clipCollector.flush();
