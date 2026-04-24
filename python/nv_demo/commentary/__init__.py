@@ -1,13 +1,13 @@
 """commentary — two-stage sports video commentary pipeline.
 
 Public API:
-    generate_commentary(agents_env, source_table, config) -> Table
+    generate_commentary(agents_env, source_df, config) -> DataFrame
 """
 import json
 
+import pyflink.dataframe as pf
 from pyflink.common import Row, Types
-from pyflink.table import DataTypes, Table
-from pyflink.table.expressions import col
+from pyflink.table import DataTypes
 from pyflink.table.udf import udf
 
 from flink_agents.api.execution_environment import AgentsExecutionEnvironment
@@ -26,21 +26,21 @@ def _validate_fds_udf(fds_json):
 
 def generate_commentary(
     agents_env: AgentsExecutionEnvironment,
-    source_table: Table,
+    source_df: pf.DataFrame,
     config: CommentaryConfig,
-) -> Table:
-    """Transform a table of video segments into a table of commentary scripts.
+) -> pf.DataFrame:
+    """Transform a DataFrame of video segments into a DataFrame of commentary scripts.
 
     Pipeline: frame_description UDF → validate UDF → CommentaryAgent
 
     Args:
         agents_env: flink-agents execution environment (LLM connection already registered).
-        source_table: upstream table; each row must contain:
+        source_df: upstream DataFrame; each row must contain:
             segment_id, segment_start_ts, segment_end_ts, frames.
         config: commentary pipeline configuration.
 
     Returns:
-        Table with columns:
+        DataFrame with columns:
             segment_id (STRING), segment_start_ts (STRING),
             segment_end_ts (STRING), commentary_script (STRING).
     """
@@ -63,25 +63,25 @@ def generate_commentary(
     )
     frame_desc_udf = create_frame_description_udf(fd_config)
 
-    desc_table = source_table.select(
-        col("segment_id"),
-        col("segment_start_ts"),
-        col("segment_end_ts"),
-        frame_desc_udf(col("segment_id"), col("frames")).alias("frame_descriptions"),
+    desc_df = (
+        source_df
+        .with_column(
+            "frame_descriptions",
+            frame_desc_udf(pf.col("segment_id"), pf.col("frames"))
+        )
+        .select("segment_id", "segment_start_ts", "segment_end_ts", "frame_descriptions")
     )
 
     # ── Step 2: Validation UDF ────────────────────────────────────────────
-    validated_table = desc_table.select(
-        col("segment_id"),
-        col("segment_start_ts"),
-        col("segment_end_ts"),
-        _validate_fds_udf(col("frame_descriptions")).alias("frame_descriptions"),
+    validated_df = desc_df.with_column(
+        "frame_descriptions",
+        _validate_fds_udf(pf.col("frame_descriptions"))
     )
 
     # ── Step 3: Commentary (flink-agents) ─────────────────────────────────
     commentary_stream = (
         agents_env
-        .from_table(validated_table, key_selector=lambda x: "stream")
+        .from_table(validated_df.to_table(), key_selector=lambda x: "stream")
         .apply(CommentaryAgent(config))
         .to_datastream()
     )
@@ -94,4 +94,4 @@ def generate_commentary(
             [Types.STRING(), Types.STRING(), Types.STRING(), Types.STRING()],
         ),
     )
-    return t_env.from_data_stream(commentary_row_stream)
+    return pf.from_table(t_env.from_data_stream(commentary_row_stream))

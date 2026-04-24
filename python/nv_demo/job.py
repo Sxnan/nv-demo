@@ -5,9 +5,9 @@ import os
 import sys
 import time
 
+import pyflink.dataframe as pf
 from pyflink.datastream import StreamExecutionEnvironment
 from pyflink.table import DataTypes, StreamTableEnvironment
-from pyflink.table.expressions import col
 from pyflink.table.udf import udf, ScalarFunction
 
 from flink_agents.api.execution_environment import AgentsExecutionEnvironment
@@ -107,6 +107,7 @@ def main() -> None:
     # instances prevent the job from finishing on bounded sources.
     env.set_parallelism(1)
     t_env = StreamTableEnvironment.create(env)
+    pf.set_table_environment(t_env)
 
     # Ensure Flink workers use the same Python interpreter (venv-aware).
     t_env.get_config().set("python.client.executable", sys.executable)
@@ -202,7 +203,7 @@ def main() -> None:
         )
     """)
 
-    source_segments = t_env.from_path("source_segments")
+    source_segments = pf.from_table(t_env.from_path("source_segments"))
 
     # ── Sink ──────────────────────────────────────────────────────────────────
 
@@ -230,20 +231,18 @@ def main() -> None:
 
     agent_inputs = (
         source_segments
-        .add_columns(
-            extract_and_collect_udf(col("segment_id"), col("video_bytes")).alias("frames")
-        )
+        .with_column("frames", extract_and_collect_udf(pf.col("segment_id"), pf.col("video_bytes")))
         .select(
-            col("segment_id"),
-            col("segment_start_ts").cast(DataTypes.STRING()).alias("segment_start_ts"),
-            col("segment_end_ts").cast(DataTypes.STRING()).alias("segment_end_ts"),
-            col("frames"),
+            "segment_id",
+            segment_start_ts=pf.col("segment_start_ts").cast(DataTypes.STRING()),
+            segment_end_ts=pf.col("segment_end_ts").cast(DataTypes.STRING()),
+            frames=pf.col("frames"),
         )
     )
 
     # ── Generate commentary ───────────────────────────────────────────────────
 
-    commentary_table = generate_commentary(agents_env, agent_inputs, commentary_config)
+    commentary_df = generate_commentary(agents_env, agent_inputs, commentary_config)
 
     # ── Synthesize audio (with JSONL logging) ────────────────────────────────
     # log_commentary_udf is a pass-through that writes to JSONL as a
@@ -251,14 +250,15 @@ def main() -> None:
     # prune it (the TTS UDF consumes its return value directly).
 
     narration_audio = (
-        commentary_table
-        .add_columns(
+        commentary_df
+        .with_column(
+            "generated_audio_bytes",
             synthesize_audio_udf(
-                col("segment_id"),
-                log_commentary_udf(col("segment_id"), col("segment_start_ts"), col("commentary_script"))
-            ).alias("generated_audio_bytes")
+                pf.col("segment_id"),
+                log_commentary_udf(pf.col("segment_id"), pf.col("segment_start_ts"), pf.col("commentary_script"))
+            )
         )
-        .select(col("segment_id"), col("generated_audio_bytes"))
+        .select("segment_id", "generated_audio_bytes")
     )
 
     # ── Join source + narration audio ─────────────────────────────────────────
@@ -266,17 +266,16 @@ def main() -> None:
     mux_inputs = (
         source_segments
         .join(
-            narration_audio.rename_columns(
-                col("segment_id").alias("_segment_id")
-            ),
-            col("segment_id") == col("_segment_id"),
+            narration_audio.rename({"segment_id": "_segment_id"}),
+            left_on="segment_id",
+            right_on="_segment_id",
         )
         .select(
-            col("segment_id"),
-            col("segment_start_ts"),
-            col("segment_end_ts"),
-            col("video_bytes"),
-            col("generated_audio_bytes"),
+            "segment_id",
+            "segment_start_ts",
+            "segment_end_ts",
+            "video_bytes",
+            "generated_audio_bytes",
         )
     )
 
@@ -284,21 +283,22 @@ def main() -> None:
 
     encoded_segments = (
         mux_inputs
-        .add_columns(
+        .with_column(
+            "encoded_video_bytes",
             mux_video_audio_udf(
-                col("segment_id"),
-                col("video_bytes"),
-                col("generated_audio_bytes"),
-            ).alias("encoded_video_bytes")
+                pf.col("segment_id"),
+                pf.col("video_bytes"),
+                pf.col("generated_audio_bytes"),
+            )
         )
         .select(
-            col("segment_id"),
-            col("segment_start_ts"),
-            col("segment_end_ts"),
-            col("encoded_video_bytes"),
+            "segment_id",
+            "segment_start_ts",
+            "segment_end_ts",
+            "encoded_video_bytes",
         )
     )
 
     # ── Write to RTMP sink ────────────────────────────────────────────────────
 
-    encoded_segments.execute_insert("encoded_output").wait()
+    encoded_segments.to_table().execute_insert("encoded_output").wait()
