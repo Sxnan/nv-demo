@@ -7,8 +7,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 import av
-from pyflink.table import DataTypes
-from pyflink.table.udf import udf
+import pyflink.dataframe as pf
 
 
 def _add_stream_compat(output_container, template_stream):
@@ -47,7 +46,7 @@ def create_mux_video_audio_udf(config: Optional[MuxConfig] = None):
 
     from nv_demo.timing import log_timing as _log_timing
 
-    @udf(result_type=DataTypes.BYTES())
+    @pf.udf(return_dtype=pf.DataType.binary())
     def mux_video_audio_udf(segment_id: str, video_bytes: bytes, audio_bytes: bytes) -> bytes:
         """
         将视频和音频合轨，输出合轨后的容器文件字节

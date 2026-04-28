@@ -8,8 +8,7 @@ from typing import Optional
 
 import dashscope
 import requests
-from pyflink.table import DataTypes
-from pyflink.table.udf import udf
+import pyflink.dataframe as pf
 
 
 @dataclass
@@ -55,7 +54,7 @@ def create_synthesize_audio_udf(config: TTSConfig):
     """
     from nv_demo.timing import log_timing as _log_timing
 
-    @udf(result_type=DataTypes.BYTES())
+    @pf.udf(return_dtype=pf.DataType.binary())
     def synthesize_audio_udf(segment_id, commentary_script):
         """
         调用千问TTS进行语音合成，返回音频字节数据

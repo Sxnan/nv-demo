@@ -8,7 +8,7 @@ import time
 import pyflink.dataframe as pf
 from pyflink.datastream import StreamExecutionEnvironment
 from pyflink.table import DataTypes, StreamTableEnvironment
-from pyflink.table.udf import udf, ScalarFunction
+from pyflink.table.udf import ScalarFunction
 
 from flink_agents.api.execution_environment import AgentsExecutionEnvironment
 from flink_agents.api.resource import ResourceType
@@ -94,7 +94,7 @@ class _ExtractAndCollectUDF(ScalarFunction):
 
 
 def _make_extract_and_collect_udf(config: ExtractionConfig, timing_log_path: str):
-    return udf(_ExtractAndCollectUDF(config, timing_log_path), result_type=DataTypes.STRING())
+    return pf.udf(_ExtractAndCollectUDF(config, timing_log_path), return_dtype=pf.DataType.string())
 
 
 # ── main ──────────────────────────────────────────────────────────────────────
@@ -110,15 +110,15 @@ def main() -> None:
     pf.set_table_environment(t_env)
 
     # Ensure Flink workers use the same Python interpreter (venv-aware).
-    t_env.get_config().set("python.client.executable", sys.executable)
-    t_env.get_config().set("python.executable", sys.executable)
+    pf.config.set("python.client.executable", sys.executable)
+    pf.config.set("python.executable", sys.executable)
 
     # Process one element at a time in Beam Python worker bundles.
     # With the default large bundle size, the worker buffers many elements,
     # which can cause deadlock with the agent's endInput/mailbox handling
     # when processing bounded sources.
-    t_env.get_config().set("python.fn-execution.bundle.size", "1")
-    t_env.get_config().set("python.fn-execution.bundle.time", "1000")
+    pf.config.set("python.fn-execution.bundle.size", "1")
+    pf.config.set("python.fn-execution.bundle.time", "1000")
 
     # uv's standalone Python embeds '/install' as sys.prefix in libpython,
     # which breaks pemja (JVM-embedded Python) because it can't find the

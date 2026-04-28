@@ -7,15 +7,13 @@ import json
 
 import pyflink.dataframe as pf
 from pyflink.common import Row, Types
-from pyflink.table import DataTypes
-from pyflink.table.udf import udf
 
 from flink_agents.api.execution_environment import AgentsExecutionEnvironment
 
 from nv_demo.commentary.config import CommentaryConfig
 
 
-@udf(result_type=DataTypes.STRING())
+@pf.udf(return_dtype=pf.DataType.string())
 def _validate_fds_udf(fds_json):
     """Apply cross-frame validation rules on JSON-serialized frame descriptions."""
     from nv_demo.commentary.validation import validate_frame_descriptions

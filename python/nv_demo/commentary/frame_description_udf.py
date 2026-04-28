@@ -12,8 +12,8 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from openai import OpenAI
-from pyflink.table import DataTypes
-from pyflink.table.udf import udf, ScalarFunction
+import pyflink.dataframe as pf
+from pyflink.table.udf import ScalarFunction
 
 from nv_demo.timing import log_timing
 
@@ -252,4 +252,4 @@ class _FrameDescriptionUDF(ScalarFunction):
 
 def create_frame_description_udf(config: FrameDescriptionConfig):
     """Create a UDF that generates frame descriptions via parallel VLM calls."""
-    return udf(_FrameDescriptionUDF(config), result_type=DataTypes.STRING())
+    return pf.udf(_FrameDescriptionUDF(config), return_dtype=pf.DataType.string())

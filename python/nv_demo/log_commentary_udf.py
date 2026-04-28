@@ -3,8 +3,8 @@
 
 import json
 import os
-from pyflink.table import DataTypes
-from pyflink.table.udf import udf, ScalarFunction
+import pyflink.dataframe as pf
+from pyflink.table.udf import ScalarFunction
 
 
 class _LogCommentaryUDF(ScalarFunction):
@@ -38,4 +38,4 @@ class _LogCommentaryUDF(ScalarFunction):
 
 
 def create_log_commentary_udf(log_path: str):
-    return udf(_LogCommentaryUDF(log_path), result_type=DataTypes.STRING())
+    return pf.udf(_LogCommentaryUDF(log_path), return_dtype=pf.DataType.string())
