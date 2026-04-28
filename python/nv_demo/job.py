@@ -4,14 +4,41 @@ Pipeline:
     HLS Source → Extract+Compress → Commentary → TTS → Mux → RTMP Sink
 
 UDF implementation status:
-    - ExtractAndCompressUDF: TODO (NV team)
+    - ExtractAndCompressUDF: implemented (NV team — GPU frame extraction)
     - GenerateCommentaryUDF: stub
     - SynthesizeAudioUDF:    stub
     - MuxVideoAudioUDF:      stub
+
+ExtractAndCompressUDF wires :class:`frame_extract.common.extractor.FrameExtractor`
+(production GPU pipeline) into a Flink Table API ``ScalarFunction``.
+Optional runtime optimizations (NVDEC LOW-latency, cached EncodeParams,
+cross-clip SimpleDecoder reuse, fast MP4 atom parser) are governed by the
+:mod:`frame_extract.patches` flags — by default driven from environment
+variables. See ``frame_extract/README.md`` for the full inventory and the
+trade-off analysis (notably ``keyframe_acceleration`` which is opt-in
+because it makes frame coverage GOP-dependent).
+
+Environment variables for ExtractAndCompressUDF (all optional; sensible
+defaults shown in parentheses):
+
+* ``NV_SAMPLE_STRATEGY``   — ``uniform_fps`` / ``uniform_n`` /
+                             ``interval`` / ``keyframe`` (``uniform_fps``)
+* ``NV_SAMPLE_FPS``        — target fps for ``uniform_fps`` (``2.0``)
+* ``NV_SAMPLE_N``          — frame count for ``uniform_n`` (``10``)
+* ``NV_SAMPLE_INTERVAL_SEC`` — interval seconds for ``interval`` (``1.0``)
+* ``NV_TARGET_W`` / ``NV_TARGET_H`` — JPEG max dim (``1280`` / ``720``)
+* ``NV_JPEG_Q``            — JPEG quality 1–100 (``85``)
+* ``NV_GPU_ID``            — CUDA device id (``0``)
+* ``NV_PATCH_LOW_LATENCY``        — opt A switch (default off)
+* ``NV_PATCH_CACHED_PARAMS``      — opt B switch (default off)
+* ``NV_PATCH_SD_REUSE``           — opt C switch (default off)
+* ``NV_PATCH_SAFE_MODE``          — opt C runtime circuit-breaker
+* ``NV_PATCH_KEYFRAME_ACCEL``     — opt-in keyframe fast path
+* ``NV_PATCH_FAST_MP4``           — opt D pure-Python MP4 atom parser
 """
 
-import base64
 import json
+import logging
 import os
 import sys
 
@@ -27,8 +54,12 @@ from pyflink.table.udf import udf, ScalarFunction
 class ExtractAndCompressUDF(ScalarFunction):
     """Extract frames from video bytes and compress to JPEG.
 
-    This UDF performs GPU-accelerated video decoding and frame compression.
-    See the adaptation guide and POC reference code for implementation details.
+    GPU-accelerated implementation backed by
+    :mod:`frame_extract.common.extractor.FrameExtractor`. Decoding goes
+    through PyNvVideoCodec (NVDEC), resize through CV-CUDA, JPEG encode
+    through nvImageCodec (nvJPEG). Optional runtime optimizations live
+    in :mod:`frame_extract.patches` and are switched on via env vars
+    (see module docstring + ``frame_extract/README.md``).
 
     Args:
         segment_id (str): Unique segment identifier.
@@ -44,18 +75,67 @@ class ExtractAndCompressUDF(ScalarFunction):
     """
 
     def open(self, function_context):
-        # TODO: Initialize GPU resources (decoder, encoder, etc.)
-        pass
+        # GPU library imports are deferred to the worker process so the
+        # JobManager (which doesn't need GPU libs) can still submit the
+        # job. Importing the patches package here also auto-installs the
+        # monkey patches; their flags default to the env-var values
+        # documented at the top of this module.
+        import frame_extract.patches as patches  # noqa: F401  (auto-install)
+        from frame_extract.common import create_extractor
+        from frame_extract.common.config import ExtractionConfig
+
+        cfg = ExtractionConfig(
+            strategy=os.getenv("NV_SAMPLE_STRATEGY", "uniform_fps"),
+            sample_fps=float(os.getenv("NV_SAMPLE_FPS", "2.0")),
+            sample_n=int(os.getenv("NV_SAMPLE_N", "10")),
+            sample_interval_sec=float(os.getenv("NV_SAMPLE_INTERVAL_SEC", "1.0")),
+            target_width=int(os.getenv("NV_TARGET_W", "1280")),
+            target_height=int(os.getenv("NV_TARGET_H", "720")),
+            jpeg_quality=int(os.getenv("NV_JPEG_Q", "85")),
+            gpu_id=int(os.getenv("NV_GPU_ID", "0")),
+        )
+        self._logger = logging.getLogger("ExtractAndCompressUDF")
+        self._extractor = create_extractor(cfg)
+        flags_on = {k: v for k, v in patches.get_flags().items() if v}
+        self._logger.info(
+            "FrameExtractor initialised: strategy=%s gpu=%s target=%sx%s "
+            "patches=%s",
+            cfg.strategy, cfg.gpu_id,
+            cfg.target_width, cfg.target_height,
+            flags_on,
+        )
 
     def eval(self, segment_id, video_bytes):
-        # TODO: Implement GPU frame extraction + compression
         if not video_bytes:
             return "[]"
-        return "[]"
+        try:
+            result = self._extractor.process_bytes(bytes(video_bytes))
+        except Exception as exc:  # pragma: no cover — defensive logging
+            self._logger.exception(
+                "Frame extraction failed for segment_id=%s (bytes=%d): %s",
+                segment_id, len(video_bytes), exc,
+            )
+            return "[]"
+
+        frames_out = [
+            {
+                "frame_seq": fr.index,
+                "frame_offset_ms": int(fr.timestamp_ms),
+                "frame_bytes": fr.base64_str,
+            }
+            for fr in result.frames
+        ]
+        self._logger.info(
+            "segment_id=%s frames=%d payload=%d bytes",
+            segment_id, len(frames_out), result.total_payload_bytes,
+        )
+        return json.dumps(frames_out)
 
     def close(self):
-        # TODO: Release GPU resources
-        pass
+        extractor = getattr(self, "_extractor", None)
+        if extractor is not None:
+            extractor.close()
+            self._extractor = None
 
 
 extract_and_compress_udf = udf(
