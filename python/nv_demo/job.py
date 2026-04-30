@@ -42,6 +42,12 @@ class _ExtractAndCollectUDF(ScalarFunction):
         self._extractor = None
 
     def open(self, function_context):
+        # Auto-install runtime patches (NVDEC LOW-latency, cached EncodeParams,
+        # SimpleDecoder reuse, fast MP4 atom parser). Flags default to OFF; opt
+        # in via NV_PATCH_* env vars. Imported in worker process so JobManager
+        # (which doesn't load GPU libs) can still submit the job.
+        import frame_extract.patches  # noqa: F401  (auto-install)
+
         from frame_extract.common.extractor import _decode_pipeline_streaming, _chain_pipeline
         self._decode = _decode_pipeline_streaming
         self._chain = _chain_pipeline
