@@ -7,6 +7,7 @@ Pipeline: input tensor/ndarray → CV-CUDA resize → nvImageCodec JPEG encode �
 """
 
 import base64
+import io as _io
 import logging
 from dataclasses import dataclass
 from typing import Optional, Tuple
@@ -25,6 +26,11 @@ try:
     from nvidia import nvimgcodec
 except ImportError:
     nvimgcodec = None
+
+try:
+    from PIL import Image as _PILImage
+except ImportError:
+    _PILImage = None
 
 from frame_extract.common.config import ExtractionConfig
 
@@ -116,6 +122,48 @@ class FrameResult:
     timestamp_ms: float = 0.0
 
 
+def _compress_frame_cpu(
+    ndarray,
+    config: ExtractionConfig,
+    index: int,
+    timestamp_ms: float,
+    out_h: int,
+    out_w: int,
+) -> FrameResult:
+    """CPU compression: Pillow resize (LANCZOS) + libjpeg JPEG encode.
+
+    No CUDA / cvcuda / nvimgcodec / torch dependency at runtime on this path.
+    """
+    if _PILImage is None:
+        raise ImportError("Pillow is required for backend='cpu'. Install with: pip install pillow")
+
+    img = _PILImage.fromarray(ndarray, mode="RGB")
+    if (out_h, out_w) != (ndarray.shape[0], ndarray.shape[1]):
+        img = img.resize((out_w, out_h), _PILImage.LANCZOS)
+
+    quality = max(config.jpeg_quality, 1)
+    while quality >= 1:
+        buf = _io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality, optimize=False)
+        jpeg_bytes = buf.getvalue()
+        if len(jpeg_bytes) <= config.max_frame_bytes:
+            break
+        logger.warning(
+            "CPU frame exceeds %d bytes (%d), retrying at quality=%d",
+            config.max_frame_bytes, len(jpeg_bytes), max(quality - config.quality_step_down, 1),
+        )
+        quality -= config.quality_step_down
+
+    return FrameResult(
+        index=index,
+        jpeg_bytes=jpeg_bytes,
+        base64_str=base64.b64encode(jpeg_bytes).decode("ascii"),
+        jpeg_size=len(jpeg_bytes),
+        jpeg_quality=max(quality, 1),
+        timestamp_ms=timestamp_ms,
+    )
+
+
 def compress_frame(
     input_data,
     config: ExtractionConfig,
@@ -130,15 +178,28 @@ def compress_frame(
 
     Args:
         input_data: CUDA tensor (H,W,3) or numpy ndarray (H,W,3).
-            CUDA tensor → zero-copy to CV-CUDA (Scene 1).
-            ndarray → H2D copy then CV-CUDA (Scene 2).
+            CUDA tensor → zero-copy to CV-CUDA (Scene 1, GPU backend).
+            ndarray (gpu) → H2D copy then CV-CUDA.
+            ndarray (cpu) → Pillow resize + JPEG (CPU backend).
         config: Extraction config (resize + JPEG params).
         index: Original frame index in video.
         timestamp_ms: Frame timestamp in milliseconds.
-        encoder: Pooled nvimgcodec.Encoder, or None to create transient.
+        encoder: Pooled nvimgcodec.Encoder (gpu only), or None to create transient.
         out_h, out_w: Pre-computed output dimensions. If None, computed
             from input shape + config.
     """
+    # ── CPU dispatch: happens before any CUDA/cvcuda/nvimgcodec touch ──
+    if config.backend == "cpu":
+        if out_h is None or out_w is None:
+            src_h, src_w = input_data.shape[0], input_data.shape[1]
+            out_h, out_w = compute_resize_dims(
+                src_h, src_w,
+                config.target_height, config.target_width,
+                config.keep_aspect_ratio,
+            )
+        return _compress_frame_cpu(input_data, config, index, timestamp_ms, out_h, out_w)
+
+    # ── GPU path (default) ──
     if encoder is None:
         encoder = nvimgcodec.Encoder()
 
@@ -179,7 +240,11 @@ class FrameCompressor:
 
     def __init__(self, config: Optional[ExtractionConfig] = None) -> None:
         self._config = config or ExtractionConfig()
-        self._encoder = nvimgcodec.Encoder()
+        # CPU backend: no pooled encoder needed (Pillow has no reusable handle).
+        if self._config.backend == "cpu":
+            self._encoder = None
+        else:
+            self._encoder = nvimgcodec.Encoder()
 
     @property
     def encoder(self):
@@ -195,8 +260,8 @@ class FrameCompressor:
         out_h: Optional[int] = None,
         out_w: Optional[int] = None,
     ) -> FrameResult:
-        """Compress a single frame with pooled encoder."""
-        if self._encoder is None:
+        """Compress a single frame with pooled encoder (gpu) or per-call (cpu)."""
+        if self._config.backend != "cpu" and self._encoder is None:
             raise RuntimeError("FrameCompressor is closed")
         return compress_frame(
             input_data, self._config, index, timestamp_ms,

@@ -2,7 +2,36 @@
 
 from __future__ import annotations
 
+import pathlib
+
 import pytest
+
+
+@pytest.fixture(params=["gpu", "cpu"])
+def backend(request):
+    """Parametrize a test across both backends. GPU requires NVIDIA libs."""
+    if request.param == "gpu":
+        pytest.importorskip("PyNvVideoCodec")
+        pytest.importorskip("cvcuda")
+    return request.param
+
+
+@pytest.fixture
+def sample_video_path():
+    """Return a small demo mp4 if present; else skip."""
+    candidates = [
+        pathlib.Path(__file__).parent.parent.parent / "demo_assets/frame_extract/input/bbb_10s_1080p.mp4",
+        pathlib.Path(__file__).parent.parent.parent / "demo_assets/frame_extract/input/futsal_30s_1080p.mp4",
+    ]
+    for p in candidates:
+        if p.exists():
+            return p
+    pytest.skip(f"demo asset not found in {candidates}")
+
+
+@pytest.fixture
+def sample_video_bytes(sample_video_path):
+    return sample_video_path.read_bytes()
 
 
 @pytest.fixture(autouse=True)

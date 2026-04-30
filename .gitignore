@@ -32,6 +32,10 @@ site/
 *.egg-info/
 pip-wheel-metadata/
 
+# Java build artifacts
+java/target/
+*.jar
+
 # IDE and editor files
 .idea/
 .vscode/
@@ -47,3 +51,11 @@ misc/
 # Video files
 *.mp4
 .env
+
+# Packed Python env artifacts (本地构建产物，不进主 git)
+nv-demo-env*.tar.gz
+nv-demo-env*.zip
+nv-demo-env*/
+nv-demo-wrapper*.tar.gz
+nv-demo-wrapper*.zip
+nv-demo-wrapper*/

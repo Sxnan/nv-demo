@@ -30,6 +30,7 @@ public class HlsTableSource implements ScanTableSource {
 
     private final String url;
     private final Duration clipDuration;
+    private final Duration grabNullTolerance;
     private final int videoQuality;
     private final String videoPreset;
     private final int audioQuality;
@@ -39,6 +40,7 @@ public class HlsTableSource implements ScanTableSource {
     public HlsTableSource(
             String url,
             Duration clipDuration,
+            Duration grabNullTolerance,
             int videoQuality,
             String videoPreset,
             int audioQuality,
@@ -46,6 +48,7 @@ public class HlsTableSource implements ScanTableSource {
             boolean ffmpegDebug) {
         this.url = url;
         this.clipDuration = clipDuration;
+        this.grabNullTolerance = grabNullTolerance;
         this.videoQuality = videoQuality;
         this.videoPreset = videoPreset;
         this.audioQuality = audioQuality;
@@ -64,6 +67,7 @@ public class HlsTableSource implements ScanTableSource {
                 new HlsSourceFunction(
                         url,
                         clipDuration,
+                        grabNullTolerance,
                         videoQuality,
                         videoPreset,
                         audioQuality,
@@ -77,6 +81,7 @@ public class HlsTableSource implements ScanTableSource {
         return new HlsTableSource(
                 url,
                 clipDuration,
+                grabNullTolerance,
                 videoQuality,
                 videoPreset,
                 audioQuality,

@@ -50,6 +50,7 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
 
     private final String url;
     private final Duration clipDuration;
+    private final long grabNullToleranceMs;
     private final int videoQuality;
     private final String videoPreset;
     private final int audioQuality;
@@ -64,6 +65,7 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
     public HlsSourceFunction(
             String url,
             Duration clipDuration,
+            Duration grabNullTolerance,
             int videoQuality,
             String videoPreset,
             int audioQuality,
@@ -71,6 +73,7 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
             boolean ffmpegDebug) {
         this.url = url;
         this.clipDuration = clipDuration;
+        this.grabNullToleranceMs = Math.max(0, grabNullTolerance.toMillis());
         this.videoQuality = videoQuality;
         this.videoPreset = videoPreset;
         this.audioQuality = audioQuality;
@@ -84,16 +87,38 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
             FFmpegLogCallback.set();
             LOG.info("FFmpeg debug logging enabled");
         }
+        final boolean recoverMode = Boolean.parseBoolean(System.getenv("NV_HLS_AUTO_RECOVER"));
+        LOG.info("HlsSourceFunction starting: url={}, autoRecover={}", url, recoverMode);
 
+        while (isRunning) {
+            boolean cleanExit = runGrabberSession(ctx);
+            if (cleanExit || !recoverMode) {
+                break;
+            }
+            // Reset alignment; next session anchors its own wall-time origin.
+            // Downstream join is keyed on segment_id (derived from grabber
+            // timecode), not wall time, so already-emitted segments stay valid.
+            firstClipWallTimeMillis = -1;
+            firstClipTimecode = -1;
+            LOG.info("Reconnect: sleeping 5s before rebuilding grabber");
+            Thread.sleep(5_000);
+        }
+        LOG.info("HlsSourceFunction exited: url={}", url);
+    }
+
+    /**
+     * Run one grabber session.
+     *
+     * @return true if exited cleanly (cancel or unrecoverable in non-recover mode); false if
+     *     grabber died and caller should consider reconnecting.
+     */
+    private boolean runGrabberSession(SourceContext<RowData> ctx) throws Exception {
         FFmpegFrameGrabber grabber = null;
         ClipCollector clipCollector = null;
-
         try {
             grabber = createGrabber();
             grabber.start();
-
             LOG.info("Started HLS grabber for URL: {}", url);
-
             clipCollector =
                     new ClipCollector(
                             grabber,
@@ -103,80 +128,117 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
                             audioQuality,
                             videoGopSize);
 
-            Frame frame;
-            long frameCount = 0;
-            int clipCount = 0;
-            while (isRunning && (frame = grabber.grab()) != null) {
-                frameCount++;
-                ClipData clipData = clipCollector.collect(frame);
-                if (clipData != null) {
-                    clipCount++;
-                    // Initialize timestamp alignment on first clip
-                    if (firstClipWallTimeMillis < 0) {
-                        firstClipWallTimeMillis = Instant.now().toEpochMilli();
-                        firstClipTimecode = clipData.endTimestamp;
-                        LOG.info(
-                                "First clip received, wall time: {}, timecode: {}",
-                                firstClipWallTimeMillis,
-                                firstClipTimecode);
+            while (isRunning) {
+                Frame frame = grabber.grab();
+                if (frame == null) {
+                    frame = waitForFrameWithTolerance(grabber);
+                    if (frame == null) {
+                        return false;
                     }
-                    RowData rowData = createRowData(clipData);
-                    synchronized (ctx.getCheckpointLock()) {
-                        ctx.collect(rowData);
-                    }
-                    LOG.info(
-                            "[HlsSource] Collected clip {}: start={}, end={}, frames_so_far={}",
-                            clipCount,
-                            clipData.startTimestamp,
-                            clipData.endTimestamp,
-                            frameCount);
                 }
+                emit(ctx, clipCollector.collect(frame));
             }
-
-            // Log why the loop exited
-            LOG.info(
-                    "[HlsSource] Grab loop exited: isRunning={}, total_frames={}, total_clips={}, grabber.getLengthInFrames={}, grabber.getTimestamp={}",
-                    isRunning,
-                    frameCount,
-                    clipCount,
-                    grabber.getLengthInFrames(),
-                    grabber.getTimestamp());
-
-            // Collect any remaining data in the buffer
-            ClipData finalClip = clipCollector.flush();
-            if (finalClip != null) {
-                RowData rowData = createRowData(finalClip);
-                synchronized (ctx.getCheckpointLock()) {
-                    ctx.collect(rowData);
-                }
-            }
-
+            // Cancel path: flush any buffered tail clip before returning clean.
+            emit(ctx, clipCollector.flush());
+            return true;
         } catch (FFmpegFrameGrabber.Exception e) {
-            if (isRunning) {
-                LOG.error("Error reading from HLS stream: {}", url, e);
-                throw e;
+            if (!isRunning) {
+                return true;
             }
+            LOG.error("Grabber error: url={}", url, e);
+            return false;
         } finally {
-            if (clipCollector != null) {
-                clipCollector.close();
+            closeQuietly(clipCollector, "clipCollector");
+            stopQuietly(grabber);
+        }
+    }
+
+    /**
+     * Retry {@link FFmpegFrameGrabber#grab()} with 1s sleeps when it returns a transient null, up
+     * to {@link #grabNullToleranceMs}. Returns the recovered frame, or {@code null} if the
+     * tolerance window elapses (caller should treat that as session death and rebuild).
+     *
+     * <p>Rationale: HLS playlists refresh on the order of TARGETDURATION (often 10s+); a single
+     * null grab within that window is normal back-pressure, not a failure. Reconnecting on every
+     * transient null causes spurious session-anchor resets that propagate as PTS discontinuities
+     * downstream.
+     */
+    private Frame waitForFrameWithTolerance(FFmpegFrameGrabber grabber) throws Exception {
+        if (grabNullToleranceMs <= 0) {
+            LOG.warn("grab() returned null: url={}", url);
+            return null;
+        }
+        long deadline = System.currentTimeMillis() + grabNullToleranceMs;
+        int attempts = 0;
+        while (isRunning && System.currentTimeMillis() < deadline) {
+            Thread.sleep(1_000);
+            attempts++;
+            Frame frame = grabber.grab();
+            if (frame != null) {
+                LOG.info(
+                        "grab() recovered after {} retries (~{}s) on url={}",
+                        attempts,
+                        attempts,
+                        url);
+                return frame;
             }
-            if (grabber != null) {
-                try {
-                    grabber.stop();
-                } catch (Exception e) {
-                    LOG.warn("Error closing grabber", e);
-                }
-            }
+        }
+        LOG.warn(
+                "grab() returned null for ~{}s ({} retries), giving up: url={}",
+                grabNullToleranceMs / 1000,
+                attempts,
+                url);
+        return null;
+    }
+
+    private void emit(SourceContext<RowData> ctx, ClipData clipData) {
+        if (clipData == null) {
+            return;
+        }
+        if (firstClipWallTimeMillis < 0) {
+            firstClipWallTimeMillis = Instant.now().toEpochMilli();
+            firstClipTimecode = clipData.endTimestamp;
+            LOG.info(
+                    "First clip received (session anchor), wall time: {}, timecode: {}",
+                    firstClipWallTimeMillis,
+                    firstClipTimecode);
+        }
+        RowData rowData = createRowData(clipData);
+        synchronized (ctx.getCheckpointLock()) {
+            ctx.collect(rowData);
+        }
+    }
+
+    private static void closeQuietly(AutoCloseable c, String name) {
+        if (c == null) return;
+        try {
+            c.close();
+        } catch (Exception e) {
+            LOG.warn("Error closing {}", name, e);
+        }
+    }
+
+    private static void stopQuietly(FFmpegFrameGrabber grabber) {
+        if (grabber == null) return;
+        try {
+            grabber.stop();
+        } catch (Exception e) {
+            LOG.warn("Error stopping grabber", e);
         }
     }
 
     private FFmpegFrameGrabber createGrabber() {
         FFmpegFrameGrabber grabber = new FFmpegFrameGrabber(url);
         grabber.setOption("allowed_extensions", "ALL");
+        grabber.setOption("m3u8_hold_counters", "100000");
+        grabber.setOption("http_persistent", "1");
         grabber.setOption("reconnect", "1");
         grabber.setOption("reconnect_streamed", "1");
-        grabber.setOption("reconnect_delay_max", "5");
-        grabber.setOption("timeout", String.valueOf(TimeUnit.SECONDS.toMicros(30)));
+        grabber.setOption("reconnect_on_network_error", "1");
+        grabber.setOption("reconnect_on_http_error", "4xx,5xx");
+        grabber.setOption("reconnect_delay_max", "120");
+        grabber.setOption("timeout", String.valueOf(TimeUnit.SECONDS.toMicros(180)));
+        grabber.setOption("rw_timeout", String.valueOf(TimeUnit.SECONDS.toMicros(180)));
         return grabber;
     }
 

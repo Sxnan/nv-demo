@@ -9,7 +9,7 @@ dependencies = [
     "apache-flink==1.20.3",
     "setuptools<81",
     "pillow>=12.2.0",
-    "av>=13.0.0",
+    "av>=16.1,<18",
     "dashscope>=1.24.6",
     "requests>=2.28.0",
 ]

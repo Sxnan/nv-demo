@@ -2,10 +2,12 @@
 
 from dataclasses import dataclass
 
-# Compute backends. Production deliverable ships only the GPU pipeline
-# (PyNvVideoCodec + cvcuda + nvImageCodec). The CPU baseline used during
-# experimentation lives in the upstream nv-demo development repo.
-VALID_BACKENDS = ("gpu",)
+# Compute backends:
+# - "gpu": PyNvVideoCodec + CV-CUDA + nvImageCodec (production GPU pipeline)
+# - "cpu": PyAV + Pillow (no NVIDIA libs required; opt-in for CPU-only TM)
+# Backend is selected per-job via ExtractionConfig.backend; the worker side also
+# honors NV_FRAME_BACKEND env var as a fallback (see job.py _ExtractAndCollectUDF).
+VALID_BACKENDS = ("gpu", "cpu")
 
 VALID_STRATEGIES = (
     # Implemented
@@ -32,9 +34,8 @@ class ExtractionConfig:
     cluster, maxinfo, hybrid) raise :class:`NotImplementedError` at runtime.
     """
 
-    # Compute backend. Only ``"gpu"`` is supported in the production
-    # deliverable; the field is kept for forward-compatibility with the
-    # development repo and future backends.
+    # Compute backend. ``"gpu"`` (default) for the production NVIDIA pipeline;
+    # ``"cpu"`` opts into the PyAV + Pillow baseline for CPU-only TaskManagers.
     backend: str = "gpu"
 
     strategy: str = "uniform_fps"

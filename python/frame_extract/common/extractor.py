@@ -20,7 +20,7 @@ from typing import List, Optional, Tuple
 
 try:
     import PyNvVideoCodec as nvc
-except ImportError:
+except Exception:
     nvc = None
 
 try:
@@ -30,8 +30,13 @@ except ImportError:
 
 try:
     import torch
-except ImportError:
+except Exception:
     torch = None
+
+try:
+    import numpy as _np
+except ImportError:
+    _np = None
 
 from frame_extract.common.config import ExtractionConfig
 from frame_extract.common.sampling import compute_sample_indices
@@ -267,6 +272,80 @@ def _decode_pipeline_streaming(
 
 
 # ---------------------------------------------------------------------------
+# Private helpers — CPU decode pipeline (PyAV + numpy)
+# ---------------------------------------------------------------------------
+
+def _decode_pipeline_cpu(
+    video_bytes: bytes,
+    config: ExtractionConfig,
+    video_path: str = "<bytes>",
+) -> DecodeResult:
+    """Pure-CPU decode via PyAV. Output frames as numpy ndarray (H,W,3) uint8 RGB.
+
+    No CUDA / PyNvVideoCodec / torch dependency at runtime on this path.
+    """
+    if av is None:
+        raise ImportError("PyAV is required for backend='cpu'. Install with: pip install av")
+    if _np is None:
+        raise ImportError("numpy is required for backend='cpu'.")
+
+    fps, src_w, src_h, total_frames, duration_sec, time_base = _get_metadata_from_bytes(video_bytes)
+
+    if fps <= 0:
+        raise ValueError(f"Video reports fps={fps}, cannot sample from bytes")
+    if total_frames <= 0:
+        return DecodeResult(
+            video_path=video_path, fps=fps,
+            total_frames=0, width=src_w, height=src_h,
+        )
+
+    indices_set = set(
+        compute_sample_indices(
+            total_frames, fps, config, video_bytes=video_bytes,
+            duration_sec=duration_sec,
+        )
+    )
+
+    raw_frames: List[RawFrame] = []
+    with av.open(io.BytesIO(video_bytes)) as container:
+        stream = container.streams.video[0]
+        try:
+            stream.thread_type = "AUTO"
+        except Exception:
+            pass
+
+        frame_idx = 0
+        for frame in container.decode(stream):
+            if frame_idx in indices_set:
+                arr = frame.to_ndarray(format="rgb24")
+                if frame.pts is not None and time_base > 0:
+                    ts_ms = float(frame.pts) * time_base * 1000.0
+                else:
+                    ts_ms = 0.0
+                raw_frames.append(RawFrame(index=frame_idx, tensor=arr, timestamp_ms=ts_ms))
+            frame_idx += 1
+            if indices_set and frame_idx > max(indices_set):
+                break
+
+    return DecodeResult(
+        video_path=video_path, fps=fps,
+        total_frames=total_frames, width=src_w, height=src_h,
+        frames=raw_frames,
+    )
+
+
+def _decode_pipeline(
+    video_bytes: bytes,
+    config: ExtractionConfig,
+    video_path: str = "<bytes>",
+) -> DecodeResult:
+    """Backend-dispatching decode. GPU → _decode_pipeline_streaming; CPU → _decode_pipeline_cpu."""
+    if config.backend == "cpu":
+        return _decode_pipeline_cpu(video_bytes, config, video_path)
+    return _decode_pipeline_streaming(video_bytes, config, video_path)
+
+
+# ---------------------------------------------------------------------------
 # Private helper — chain (decode + compress)
 # ---------------------------------------------------------------------------
 
@@ -326,20 +405,20 @@ def decode_frames(
     with open(video_path, "rb") as f:
         video_bytes = f.read()
 
-    return _decode_pipeline_streaming(video_bytes, config, video_path=video_path)
+    return _decode_pipeline(video_bytes, config, video_path=video_path)
 
 
 def decode_frames_from_bytes(
     video_bytes: bytes,
     config: Optional[ExtractionConfig] = None,
 ) -> DecodeResult:
-    """Decode-only from bytes: returns CUDA tensors, no compression."""
+    """Decode-only from bytes: returns CUDA tensors (gpu) or numpy ndarray (cpu)."""
     if not video_bytes:
         raise ValueError("video_bytes is empty")
     if config is None:
         config = ExtractionConfig()
 
-    return _decode_pipeline_streaming(video_bytes, config)
+    return _decode_pipeline(video_bytes, config)
 
 
 # ---------------------------------------------------------------------------
@@ -357,7 +436,7 @@ def extract_frames(
     with open(video_path, "rb") as f:
         video_bytes = f.read()
 
-    decode_result = _decode_pipeline_streaming(video_bytes, config, video_path=video_path)
+    decode_result = _decode_pipeline(video_bytes, config, video_path=video_path)
     return _chain_pipeline(decode_result, config)
 
 
@@ -371,7 +450,7 @@ def extract_frames_from_bytes(
     if config is None:
         config = ExtractionConfig()
 
-    decode_result = _decode_pipeline_streaming(video_bytes, config)
+    decode_result = _decode_pipeline(video_bytes, config)
     return _chain_pipeline(decode_result, config)
 
 

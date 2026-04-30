@@ -50,6 +50,19 @@ public class MediaStreamTableFactory implements DynamicTableSourceFactory, Dynam
                     .defaultValue(Duration.ofSeconds(10))
                     .withDescription("Duration of each video clip.");
 
+    // Advanced source tuning
+    public static final ConfigOption<Duration> SOURCE_GRAB_NULL_TOLERANCE =
+            key("source.grab-null-tolerance")
+                    .durationType()
+                    .defaultValue(Duration.ofSeconds(20))
+                    .withDescription(
+                            "Advanced. How long to keep retrying grab() with 1s sleeps when "
+                                    + "FFmpeg returns a transient null frame (e.g. while waiting for "
+                                    + "the next HLS segment to appear) before giving up and rebuilding "
+                                    + "the grabber. Each rebuild resets the session anchor and creates "
+                                    + "a discontinuity downstream, so this should be larger than the "
+                                    + "longest expected EXT-X-TARGETDURATION of the source playlist.");
+
     // Encoding options (shared by source and sink)
     public static final ConfigOption<Integer> VIDEO_QUALITY =
             key("video.quality")
@@ -121,6 +134,7 @@ public class MediaStreamTableFactory implements DynamicTableSourceFactory, Dynam
         Set<ConfigOption<?>> options = new HashSet<>();
         options.add(SOURCE_URL);
         options.add(CLIP_DURATION);
+        options.add(SOURCE_GRAB_NULL_TOLERANCE);
         options.add(VIDEO_QUALITY);
         options.add(VIDEO_PRESET);
         options.add(AUDIO_QUALITY);
@@ -140,6 +154,7 @@ public class MediaStreamTableFactory implements DynamicTableSourceFactory, Dynam
             throw new IllegalArgumentException("source.url is required for HLS source");
         }
         Duration clipDuration = configuration.get(CLIP_DURATION);
+        Duration grabNullTolerance = configuration.get(SOURCE_GRAB_NULL_TOLERANCE);
         int videoQuality = configuration.get(VIDEO_QUALITY);
         String videoPreset = configuration.get(VIDEO_PRESET).getValue();
         int audioQuality = configuration.get(AUDIO_QUALITY);
@@ -151,6 +166,7 @@ public class MediaStreamTableFactory implements DynamicTableSourceFactory, Dynam
         return new HlsTableSource(
                 url,
                 clipDuration,
+                grabNullTolerance,
                 videoQuality,
                 videoPreset,
                 audioQuality,
