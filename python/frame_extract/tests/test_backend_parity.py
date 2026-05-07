@@ -90,3 +90,28 @@ def test_cpu_extract_smoke(sample_video_bytes):
     assert r.frames_sampled == 3
     for fr in r.frames:
         assert fr.jpeg_bytes[:2] == b"\xff\xd8"
+
+
+def test_cpu_decode_timestamp_base_pts_anchored(sample_video_bytes, monkeypatch):
+    """First sampled frame's timestamp_ms must be 0 (segment-relative).
+
+    Built-in sampling strategies all anchor at frame 0, where pts−pts==0 hides
+    a missing base_pts subtraction. Force a non-zero first sampled index to
+    expose it.
+    """
+    cfg = ExtractionConfig(backend="cpu", strategy="uniform_n", sample_n=3)
+
+    sampled = [10, 20, 30]
+    monkeypatch.setattr(
+        "frame_extract.common.extractor.compute_sample_indices",
+        lambda *a, **kw: sampled,
+    )
+
+    r = decode_frames_from_bytes(sample_video_bytes, cfg)
+    assert [f.index for f in r.frames] == sampled
+
+    assert r.frames[0].timestamp_ms == 0.0, (
+        f"first sampled ts_ms must be base-anchored, got {r.frames[0].timestamp_ms}ms"
+    )
+    assert r.frames[1].timestamp_ms > r.frames[0].timestamp_ms
+    assert r.frames[2].timestamp_ms > r.frames[1].timestamp_ms

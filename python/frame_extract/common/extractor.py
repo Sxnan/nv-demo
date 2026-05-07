@@ -311,6 +311,7 @@ def _decode_pipeline_cpu(
     max_index = max(indices_set) if indices_set else -1
 
     raw_frames: List[RawFrame] = []
+    base_pts = None
     with av.open(io.BytesIO(video_bytes)) as container:
         stream = container.streams.video[0]
         try:
@@ -322,10 +323,10 @@ def _decode_pipeline_cpu(
         for frame in container.decode(stream):
             if frame_idx in indices_set:
                 arr = frame.to_ndarray(format="rgb24")
-                if frame.pts is not None and time_base > 0:
-                    ts_ms = float(frame.pts) * time_base * 1000.0
-                else:
-                    ts_ms = 0.0
+                pts = frame.pts if frame.pts is not None else 0
+                if base_pts is None:
+                    base_pts = pts
+                ts_ms = float(pts - base_pts) * time_base * 1000.0 if time_base > 0 else 0.0
                 raw_frames.append(RawFrame(index=frame_idx, tensor=arr, timestamp_ms=ts_ms))
             frame_idx += 1
             if frame_idx > max_index:
