@@ -63,6 +63,16 @@ public class MediaStreamTableFactory implements DynamicTableSourceFactory, Dynam
                                     + "a discontinuity downstream, so this should be larger than the "
                                     + "longest expected EXT-X-TARGETDURATION of the source playlist.");
 
+    public static final ConfigOption<Boolean> SOURCE_AUTO_RECOVER =
+            key("source.auto-recover")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to auto-reconnect on transient grabber failures (FFmpeg "
+                                    + "exception, null-grab tolerance exhausted) instead of failing "
+                                    + "the source. When false, failures propagate so Flink failover "
+                                    + "restarts the job.");
+
     // Encoding options (shared by source and sink)
     public static final ConfigOption<Integer> VIDEO_QUALITY =
             key("video.quality")
@@ -135,6 +145,7 @@ public class MediaStreamTableFactory implements DynamicTableSourceFactory, Dynam
         options.add(SOURCE_URL);
         options.add(CLIP_DURATION);
         options.add(SOURCE_GRAB_NULL_TOLERANCE);
+        options.add(SOURCE_AUTO_RECOVER);
         options.add(VIDEO_QUALITY);
         options.add(VIDEO_PRESET);
         options.add(AUDIO_QUALITY);
@@ -155,6 +166,7 @@ public class MediaStreamTableFactory implements DynamicTableSourceFactory, Dynam
         }
         Duration clipDuration = configuration.get(CLIP_DURATION);
         Duration grabNullTolerance = configuration.get(SOURCE_GRAB_NULL_TOLERANCE);
+        boolean autoRecover = configuration.get(SOURCE_AUTO_RECOVER);
         int videoQuality = configuration.get(VIDEO_QUALITY);
         String videoPreset = configuration.get(VIDEO_PRESET).getValue();
         int audioQuality = configuration.get(AUDIO_QUALITY);
@@ -167,6 +179,7 @@ public class MediaStreamTableFactory implements DynamicTableSourceFactory, Dynam
                 url,
                 clipDuration,
                 grabNullTolerance,
+                autoRecover,
                 videoQuality,
                 videoPreset,
                 audioQuality,

@@ -333,6 +333,11 @@ def main() -> None:
 
     source_url = os.environ["NV_SOURCE_URL"].replace("'", "''")  # presence checked above
     clip_duration = os.getenv("NV_CLIP_DURATION", "10 s").replace("'", "''")
+    auto_recover = os.getenv("NV_HLS_AUTO_RECOVER", "false").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
     sink_url = os.environ["NV_SINK_URL"].replace("'", "''")
 
     t_env.execute_sql(f"""
@@ -343,9 +348,10 @@ def main() -> None:
             video_bytes          BYTES,
             original_audio_bytes BYTES
         ) WITH (
-            'connector'     = 'mediastream',
-            'source.url'    = '{source_url}',
-            'clip.duration' = '{clip_duration}'
+            'connector'          = 'mediastream',
+            'source.url'         = '{source_url}',
+            'clip.duration'      = '{clip_duration}',
+            'source.auto-recover' = '{str(auto_recover).lower()}'
         )
     """)
     # ⚠️ CRITICAL: pin the connector to a single physical operator.

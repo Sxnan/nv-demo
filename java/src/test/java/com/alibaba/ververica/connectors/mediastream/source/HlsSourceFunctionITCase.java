@@ -68,6 +68,8 @@ class HlsSourceFunctionITCase {
                 new HlsSourceFunction(
                         url,
                         java.time.Duration.ofSeconds(5),
+                        java.time.Duration.ofSeconds(20),
+                        false,
                         VIDEO_QUALITY.defaultValue(),
                         VIDEO_PRESET.defaultValue().getValue(),
                         AUDIO_QUALITY.defaultValue(),
@@ -82,7 +84,15 @@ class HlsSourceFunctionITCase {
         String url = "http://localhost/hls/stream.m3u8";
         HlsTableSource tableSource =
                 new HlsTableSource(
-                        url, java.time.Duration.ofSeconds(5), 18, "medium", 2, null, false);
+                        url,
+                        java.time.Duration.ofSeconds(5),
+                        java.time.Duration.ofSeconds(20),
+                        false,
+                        18,
+                        "medium",
+                        2,
+                        null,
+                        false);
 
         assertThat(tableSource).isNotNull();
         assertThat(tableSource.copy()).isNotSameAs(tableSource);

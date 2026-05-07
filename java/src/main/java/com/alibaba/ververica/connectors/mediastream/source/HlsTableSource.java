@@ -31,6 +31,7 @@ public class HlsTableSource implements ScanTableSource {
     private final String url;
     private final Duration clipDuration;
     private final Duration grabNullTolerance;
+    private final boolean autoRecover;
     private final int videoQuality;
     private final String videoPreset;
     private final int audioQuality;
@@ -41,6 +42,7 @@ public class HlsTableSource implements ScanTableSource {
             String url,
             Duration clipDuration,
             Duration grabNullTolerance,
+            boolean autoRecover,
             int videoQuality,
             String videoPreset,
             int audioQuality,
@@ -49,6 +51,7 @@ public class HlsTableSource implements ScanTableSource {
         this.url = url;
         this.clipDuration = clipDuration;
         this.grabNullTolerance = grabNullTolerance;
+        this.autoRecover = autoRecover;
         this.videoQuality = videoQuality;
         this.videoPreset = videoPreset;
         this.audioQuality = audioQuality;
@@ -68,6 +71,7 @@ public class HlsTableSource implements ScanTableSource {
                         url,
                         clipDuration,
                         grabNullTolerance,
+                        autoRecover,
                         videoQuality,
                         videoPreset,
                         audioQuality,
@@ -82,6 +86,7 @@ public class HlsTableSource implements ScanTableSource {
                 url,
                 clipDuration,
                 grabNullTolerance,
+                autoRecover,
                 videoQuality,
                 videoPreset,
                 audioQuality,

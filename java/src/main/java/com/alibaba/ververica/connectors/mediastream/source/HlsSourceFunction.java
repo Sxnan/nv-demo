@@ -51,6 +51,7 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
     private final String url;
     private final Duration clipDuration;
     private final long grabNullToleranceMs;
+    private final boolean autoRecover;
     private final int videoQuality;
     private final String videoPreset;
     private final int audioQuality;
@@ -67,6 +68,7 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
             String url,
             Duration clipDuration,
             Duration grabNullTolerance,
+            boolean autoRecover,
             int videoQuality,
             String videoPreset,
             int audioQuality,
@@ -75,6 +77,7 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
         this.url = url;
         this.clipDuration = clipDuration;
         this.grabNullToleranceMs = Math.max(0, grabNullTolerance.toMillis());
+        this.autoRecover = autoRecover;
         this.videoQuality = videoQuality;
         this.videoPreset = videoPreset;
         this.audioQuality = audioQuality;
@@ -88,11 +91,10 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
             FFmpegLogCallback.set();
             LOG.info("FFmpeg debug logging enabled");
         }
-        final boolean recoverMode = Boolean.parseBoolean(System.getenv("NV_HLS_AUTO_RECOVER"));
-        LOG.info("HlsSourceFunction starting: url={}, autoRecover={}", url, recoverMode);
+        LOG.info("HlsSourceFunction starting: url={}, autoRecover={}", url, autoRecover);
 
         while (isRunning) {
-            boolean cleanExit = runGrabberSession(ctx, recoverMode);
+            boolean cleanExit = runGrabberSession(ctx);
             if (cleanExit) {
                 break;
             }
@@ -108,18 +110,15 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
     }
 
     /**
-     * Run one grabber session.
-     *
-     * <p>recoverMode controls failure semantics: when {@code true}, transient grabber failures
-     * (FFmpeg exception, null-grab tolerance exhausted) return {@code false} so the caller can
-     * reconnect. When {@code false} the same conditions are rethrown so Flink failover triggers —
-     * silently exiting would leave downstream starved without restart.
+     * Run one grabber session. When {@link #autoRecover} is {@code true}, transient grabber
+     * failures (FFmpeg exception, null-grab tolerance exhausted) return {@code false} so the caller
+     * can reconnect. When {@code false} the same conditions are rethrown so Flink failover triggers
+     * — silently exiting would leave downstream starved without restart.
      *
      * @return true if exited cleanly (cancel or natural EOF); false if the session died and
-     *     recoverMode asked the caller to reconnect.
+     *     auto-recover asked the caller to reconnect.
      */
-    private boolean runGrabberSession(SourceContext<RowData> ctx, boolean recoverMode)
-            throws Exception {
+    private boolean runGrabberSession(SourceContext<RowData> ctx) throws Exception {
         ClipCollector clipCollector = null;
         try {
             this.activeGrabber = createGrabber();
@@ -145,7 +144,7 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
                         if (!isRunning) {
                             return true;
                         }
-                        if (!recoverMode) {
+                        if (!autoRecover) {
                             throw new IOException(
                                     "HLS grabber stalled past tolerance window without"
                                             + " recovery (url="
@@ -164,8 +163,7 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
             if (!isRunning) {
                 return true;
             }
-            if (!recoverMode) {
-                // Surface the failure so Flink failover can restart the source.
+            if (!autoRecover) {
                 throw e;
             }
             LOG.error("Grabber error (will reconnect): url={}", url, e);
