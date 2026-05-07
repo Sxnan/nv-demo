@@ -115,3 +115,19 @@ def test_cpu_decode_timestamp_base_pts_anchored(sample_video_bytes, monkeypatch)
     )
     assert r.frames[1].timestamp_ms > r.frames[0].timestamp_ms
     assert r.frames[2].timestamp_ms > r.frames[1].timestamp_ms
+
+
+def test_cpu_decode_raises_on_zero_frames(sample_video_bytes, monkeypatch):
+    """Mirror GPU 0-frame guard: VBR containers can overstate frame count, so
+    sampler indices may fall entirely outside the decodable range. Empty
+    DecodeResult must surface as RuntimeError, not propagate silently.
+    """
+    cfg = ExtractionConfig(backend="cpu", strategy="uniform_n", sample_n=1)
+
+    monkeypatch.setattr(
+        "frame_extract.common.extractor.compute_sample_indices",
+        lambda *a, **kw: [10**9],
+    )
+
+    with pytest.raises(RuntimeError, match="0 frames"):
+        decode_frames_from_bytes(sample_video_bytes, cfg)

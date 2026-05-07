@@ -332,6 +332,12 @@ def _decode_pipeline_cpu(
             if frame_idx > max_index:
                 break
 
+    if not raw_frames and total_frames > 0:
+        raise RuntimeError(
+            f"CPU decode produced 0 frames from {total_frames} expected "
+            "(container metadata may overstate frame count for VBR sources)"
+        )
+
     return DecodeResult(
         video_path=video_path, fps=fps,
         total_frames=total_frames, width=src_w, height=src_h,
