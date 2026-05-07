@@ -139,7 +139,13 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
                 if (frame == null) {
                     frame = waitForFrameWithTolerance(grabber);
                     if (frame == null) {
-                        if (isRunning && !recoverMode) {
+                        // cancel() raced us inside waitForFrameWithTolerance —
+                        // treat as clean exit so run() breaks immediately
+                        // instead of resetting state and sleeping 5s.
+                        if (!isRunning) {
+                            return true;
+                        }
+                        if (!recoverMode) {
                             throw new IOException(
                                     "HLS grabber stalled past tolerance window without"
                                             + " recovery (url="

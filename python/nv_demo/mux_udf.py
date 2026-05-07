@@ -192,8 +192,15 @@ def mux_video_audio_with_subtitle(
     audio_in = av.open(io.BytesIO(audio_bytes), mode="r")
 
     out_buf = io.BytesIO()
-    output = av.open(out_buf, mode="w", format=config.output_format)
-    output.container_options.update({"avoid_negative_ts": "make_zero"})
+    # Pass avoid_negative_ts at av.open() time — equivalent to mutating
+    # container_options after open (PyAV reads it lazily on first mux), but
+    # this form makes the intent obvious without relying on lazy behavior.
+    output = av.open(
+        out_buf,
+        mode="w",
+        format=config.output_format,
+        container_options={"avoid_negative_ts": "make_zero"},
+    )
 
     use_burn_in = config.burn_in_subtitle and cues
     in_a_stream = audio_in.streams.audio[0]

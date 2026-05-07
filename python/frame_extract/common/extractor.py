@@ -305,6 +305,10 @@ def _decode_pipeline_cpu(
             duration_sec=duration_sec,
         )
     )
+    # Hoist max() out of the decode loop: indices_set is immutable here, and
+    # `max()` on a set is O(n). Recomputing it per frame turned the loop into
+    # O(frames × len(indices_set)).
+    max_index = max(indices_set) if indices_set else -1
 
     raw_frames: List[RawFrame] = []
     with av.open(io.BytesIO(video_bytes)) as container:
@@ -324,7 +328,7 @@ def _decode_pipeline_cpu(
                     ts_ms = 0.0
                 raw_frames.append(RawFrame(index=frame_idx, tensor=arr, timestamp_ms=ts_ms))
             frame_idx += 1
-            if indices_set and frame_idx > max(indices_set):
+            if frame_idx > max_index:
                 break
 
     return DecodeResult(
