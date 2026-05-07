@@ -4,13 +4,15 @@
 完整 job.py 依赖真 HLS 源 + RTMP sink（本机没法假；mediastream connector 强依赖
 net protocol）。本脚本只跑 Phase 3 改动的 schema-critical 路径：
 
-  TTS UDF → Row(audio, cues) → split fields → mux UDF (with cues)
+  synthesize_audio_udf  → audio_bytes (BINARY)
+  synthesize_cues_udf   → subtitle_cues (STRING JSON)
+  mux UDF (4-arg, 含 cues) → encoded_mp4
 
 用 from_elements 喂一行假数据（commentary text + video bytes），过完整 PyFlink
-Table API + UDF + Row schema 拆解，输出落到 in-memory sink。验证：
+Table API + UDF，输出落到 in-memory sink。验证：
 
-  1. tts_result_data_type() ROW schema 在 PyFlink runtime 下能注册
-  2. col("tts_result").get("audio") / .get("cues") 拆字段 expression 能执行
+  1. 两个独立 TTS UDF 在 PyFlink runtime 下能注册
+  2. 同一行的两次 invoke 走 provider 单次调用（result cache 命中）
   3. mux UDF 4-arg signature (含 cues) 能调通
   4. 输出 mp4 含 v + a + s 三流
 
@@ -36,7 +38,11 @@ from pyflink.table import DataTypes, EnvironmentSettings, Schema, StreamTableEnv
 from pyflink.table.expressions import col
 
 from nv_demo.mux_udf import MuxConfig, create_mux_video_audio_udf
-from nv_demo.tts_udf import TTSConfig, create_synthesize_audio_udf
+from nv_demo.tts_udf import (
+    TTSConfig,
+    create_synthesize_audio_udf,
+    create_synthesize_cues_udf,
+)
 
 
 DEFAULT_VIDEO = "demo_assets/video_add_audio_track/input/old_video.mp4"
@@ -80,6 +86,7 @@ def main() -> int:
         instruction="你说话的情感是happy。",
     )
     synthesize_audio_udf = create_synthesize_audio_udf(tts_config)
+    synthesize_cues_udf = create_synthesize_cues_udf(tts_config)
 
     mux_config = MuxConfig(enable_subtitle=True, subtitle_language="zho")
     mux_video_audio_udf = create_mux_video_audio_udf(mux_config)
@@ -105,15 +112,19 @@ def main() -> int:
             .build(),
     )
 
-    # ── Stage 1: TTS UDF returns ROW(audio, cues) ─────────────────────────────
-    print("[smoke] [1/2] TTS UDF (ROW return)...")
+    # ── Stage 1: invoke audio + cues UDFs side-by-side ────────────────────────
+    # The two UDFs share a per-process result cache keyed on
+    # (segment_id, script_hash), so the provider is called once per row even
+    # though we invoke synthesize twice in the SELECT.
+    print("[smoke] [1/2] TTS UDFs (audio + cues)...")
     narration = source_tbl.add_columns(
-        synthesize_audio_udf(col("segment_id"), col("commentary_script")).alias("tts_result")
+        synthesize_audio_udf(col("segment_id"), col("commentary_script")).alias("audio_bytes"),
+        synthesize_cues_udf(col("segment_id"), col("commentary_script")).alias("subtitle_cues"),
     ).select(
         col("segment_id"),
         col("video_bytes"),
-        col("tts_result").get("audio").alias("audio_bytes"),
-        col("tts_result").get("cues").alias("subtitle_cues"),
+        col("audio_bytes"),
+        col("subtitle_cues"),
     )
 
     # ── Stage 2: mux UDF with 4 args ─────────────────────────────────────────

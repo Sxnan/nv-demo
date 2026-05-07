@@ -31,18 +31,20 @@ uv run python -m examples.frame_extract_cpu_example demo_assets/frame_extract/in
 ```
 source (segment_id, video_bytes)
       │
-      │ join_lateral(extract_frames_udtf)  ← PyAV 解码每帧 → raw RGB bytes
+      │ join_lateral(extract_and_compress_udtf)
+      │   ← extract_frames_from_bytes(): PyAV decode + Pillow resize/encode
+      │   ← yield 每帧 (frame_seq, frame_offset_ms, jpeg_size, jpeg_quality, jpeg_bytes)
       ▼
-(segment_id, frame_seq, frame_offset_ms, frame_height, frame_width, frame_bytes)
-      │
-      │ add_columns(compress_frame_udf)    ← Pillow resize + JPEG 编码
-      ▼
-(segment_id, frame_seq, jpeg_bytes, jpeg_size, jpeg_quality)
+(segment_id, frame_seq, frame_offset_ms, jpeg_size, jpeg_quality, jpeg_bytes)
       │
       │ add_columns(save_jpeg_udf)         ← 写到 out_dir/<segment>/frame_XXXX.jpg
       ▼
 print_sink
 ```
+
+注：与生产 job.py 的 `_ExtractAndCollectUDF`（单 ScalarFunction，返回 JSON 数组）
+对比，本 example 用 UDTF 把每帧拆成独立行，便于 add_columns 链式落盘。两种写法
+backed by 同一份 `extract_frames_from_bytes` 公共 API。
 """
 
 import argparse
@@ -56,13 +58,42 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from pyflink.datastream import StreamExecutionEnvironment
 from pyflink.table import DataTypes, StreamTableEnvironment
 from pyflink.table.expressions import col
-from pyflink.table.udf import udf
+from pyflink.table.udf import udf, udtf
 
 from frame_extract.common.config import ExtractionConfig
-from frame_extract.flink.operators import (
-    make_extract_frames_udtf,
-    make_compress_frame_udf,
-)
+from frame_extract.common.extractor import extract_frames_from_bytes
+
+
+def _build_extract_and_compress_udtf(cfg: ExtractionConfig):
+    """Factory: UDTF that decodes + compresses (CPU path) and yields per-frame rows.
+
+    Backed by the public `extract_frames_from_bytes` API. CPU backend goes through
+    PyAV (decode) + Pillow (resize + JPEG encode) — no NVIDIA libs touched.
+    """
+
+    @udtf(
+        result_types=[
+            DataTypes.INT(),     # frame_seq
+            DataTypes.BIGINT(),  # frame_offset_ms
+            DataTypes.BIGINT(),  # jpeg_size
+            DataTypes.INT(),     # jpeg_quality
+            DataTypes.BYTES(),   # jpeg_bytes
+        ]
+    )
+    def extract_and_compress_udtf(video_bytes: bytes):
+        if not video_bytes:
+            return
+        result = extract_frames_from_bytes(video_bytes, cfg)
+        for fr in result.frames:
+            yield (
+                int(fr.index),
+                int(fr.timestamp_ms),
+                int(fr.jpeg_size),
+                int(fr.jpeg_quality),
+                fr.jpeg_bytes,
+            )
+
+    return extract_and_compress_udtf
 
 
 def _build_save_jpeg_udf(out_dir: pathlib.Path):
@@ -127,9 +158,7 @@ def main() -> None:
     )
     cfg.validate()
 
-    # Flink operators 在 CPU backend 下强制 zero_copy=False
-    extract_udtf = make_extract_frames_udtf(cfg, zero_copy=False)
-    compress_udf = make_compress_frame_udf(cfg, zero_copy=False)
+    extract_and_compress_udtf = _build_extract_and_compress_udtf(cfg)
     save_jpeg_udf = _build_save_jpeg_udf(out_dir)
 
     # ── Source: 单 segment，用 from_elements 注入 (segment_id, video_bytes) ─────
@@ -152,26 +181,17 @@ def main() -> None:
         """
     )
 
-    # ── Pipeline: extract(UDTF) → compress(UDF) → save(UDF) ────────────────────
+    # ── Pipeline: extract+compress(UDTF) → save(UDF) ───────────────────────────
     frames = (
         t_env.from_path("source_segments")
         .join_lateral(
-            extract_udtf(col("video_bytes")).alias(
-                "frame_seq", "frame_offset_ms", "frame_height", "frame_width", "frame_bytes",
+            extract_and_compress_udtf(col("video_bytes")).alias(
+                "frame_seq", "frame_offset_ms", "jpeg_size", "jpeg_quality", "jpeg_bytes",
             )
         )
         .add_columns(
-            compress_udf(col("frame_bytes"), col("frame_height"), col("frame_width")).alias("compressed")
-        )
-        .select(
-            col("segment_id"),
-            col("frame_seq"),
-            col("compressed").get("jpeg_bytes").alias("jpeg_bytes"),
-            col("compressed").get("jpeg_quality").alias("jpeg_quality"),
-            col("compressed").get("jpeg_size").alias("jpeg_size"),
-        )
-        .add_columns(
-            save_jpeg_udf(col("segment_id"), col("frame_seq"), col("jpeg_bytes")).alias("file_path")
+            save_jpeg_udf(col("segment_id"), col("frame_seq"), col("jpeg_bytes"))
+            .alias("file_path")
         )
         .select(
             col("segment_id"),

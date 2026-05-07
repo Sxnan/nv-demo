@@ -477,10 +477,14 @@ class FrameExtractor:
         return self.process_bytes(video_bytes)
 
     def process_bytes(self, video_bytes: bytes) -> ExtractionResult:
-        """Chain mode from bytes with pooled encoder."""
+        """Chain mode from bytes with pooled encoder.
+
+        Backend dispatched via _decode_pipeline so backend='cpu' takes the PyAV
+        path without ever touching PyNvVideoCodec / cvcuda / nvimgcodec.
+        """
         if not video_bytes:
             raise ValueError("video_bytes is empty")
-        decode_result = _decode_pipeline_streaming(video_bytes, self._config)
+        decode_result = _decode_pipeline(video_bytes, self._config)
         return _chain_pipeline(decode_result, self._config, encoder=self._compressor.encoder)
 
     def decode(self, video_path: str) -> DecodeResult:
@@ -490,10 +494,10 @@ class FrameExtractor:
         return self.decode_bytes(video_bytes)
 
     def decode_bytes(self, video_bytes: bytes) -> DecodeResult:
-        """Decode-only from bytes."""
+        """Decode-only from bytes. Backend dispatched via _decode_pipeline."""
         if not video_bytes:
             raise ValueError("video_bytes is empty")
-        return _decode_pipeline_streaming(video_bytes, self._config)
+        return _decode_pipeline(video_bytes, self._config)
 
     def close(self) -> None:
         self._compressor.close()

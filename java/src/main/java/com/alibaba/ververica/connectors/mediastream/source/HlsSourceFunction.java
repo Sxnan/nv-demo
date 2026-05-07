@@ -91,8 +91,8 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
         LOG.info("HlsSourceFunction starting: url={}, autoRecover={}", url, recoverMode);
 
         while (isRunning) {
-            boolean cleanExit = runGrabberSession(ctx);
-            if (cleanExit || !recoverMode) {
+            boolean cleanExit = runGrabberSession(ctx, recoverMode);
+            if (cleanExit) {
                 break;
             }
             // Reset alignment; next session anchors its own wall-time origin.
@@ -109,10 +109,16 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
     /**
      * Run one grabber session.
      *
-     * @return true if exited cleanly (cancel or unrecoverable in non-recover mode); false if
-     *     grabber died and caller should consider reconnecting.
+     * <p>recoverMode controls failure semantics: when {@code true}, transient grabber failures
+     * (FFmpeg exception, null-grab tolerance exhausted) return {@code false} so the caller can
+     * reconnect. When {@code false} the same conditions are rethrown so Flink failover triggers —
+     * silently exiting would leave downstream starved without restart.
+     *
+     * @return true if exited cleanly (cancel or natural EOF); false if the session died and
+     *     recoverMode asked the caller to reconnect.
      */
-    private boolean runGrabberSession(SourceContext<RowData> ctx) throws Exception {
+    private boolean runGrabberSession(SourceContext<RowData> ctx, boolean recoverMode)
+            throws Exception {
         FFmpegFrameGrabber grabber = null;
         ClipCollector clipCollector = null;
         try {
@@ -133,6 +139,13 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
                 if (frame == null) {
                     frame = waitForFrameWithTolerance(grabber);
                     if (frame == null) {
+                        if (isRunning && !recoverMode) {
+                            throw new IOException(
+                                    "HLS grabber stalled past tolerance window without"
+                                            + " recovery (url="
+                                            + url
+                                            + ")");
+                        }
                         return false;
                     }
                 }
@@ -145,7 +158,11 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
             if (!isRunning) {
                 return true;
             }
-            LOG.error("Grabber error: url={}", url, e);
+            if (!recoverMode) {
+                // Surface the failure so Flink failover can restart the source.
+                throw e;
+            }
+            LOG.error("Grabber error (will reconnect): url={}", url, e);
             return false;
         } finally {
             closeQuietly(clipCollector, "clipCollector");

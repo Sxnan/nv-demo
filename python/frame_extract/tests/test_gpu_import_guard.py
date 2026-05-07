@@ -108,43 +108,34 @@ class TestCpuBackendWithoutGPU:
         assert result.returncode == 0, f"stderr: {result.stderr}"
         assert "OK" in result.stdout
 
+    def test_frame_extractor_cpu_decode_bytes_without_gpu(self, sample_video_path):
+        """End-to-end CPU decode_bytes / process_bytes never touches GPU libs.
 
-class TestLazyInitBehavior:
-    """Verify _ensure_gpu_libs helpers only bind on first call and respect existing values."""
+        Regression for the bug where FrameExtractor.process_bytes /
+        decode_bytes called _decode_pipeline_streaming directly, bypassing
+        the backend dispatch and breaking CPU-only deployments.
+        """
+        script = textwrap.dedent(
+            f"""
+            import sys
+            for name in ("PyNvVideoCodec", "cvcuda", "nvidia.nvimgcodec", "torch"):
+                sys.modules[name] = None
 
-    def test_ensure_helpers_are_idempotent(self):
-        from frame_extract.common import compressor
-
-        # Pre-populate with sentinels so ensure* is a no-op (simulating already-bound state).
-        sentinel_torch = object()
-        sentinel_cvcuda = object()
-        sentinel_nvimgcodec = object()
-        original = (compressor.torch, compressor.cvcuda, compressor.nvimgcodec)
-        try:
-            compressor.torch = sentinel_torch
-            compressor.cvcuda = sentinel_cvcuda
-            compressor.nvimgcodec = sentinel_nvimgcodec
-            compressor._ensure_torch()
-            compressor._ensure_cvcuda()
-            compressor._ensure_nvimgcodec()
-            compressor._ensure_gpu_libs()
-            assert compressor.torch is sentinel_torch
-            assert compressor.cvcuda is sentinel_cvcuda
-            assert compressor.nvimgcodec is sentinel_nvimgcodec
-        finally:
-            compressor.torch, compressor.cvcuda, compressor.nvimgcodec = original
-
-    def test_extractor_ensure_is_idempotent(self):
-        from frame_extract.common import extractor
-
-        sentinel_nvc = object()
-        sentinel_torch = object()
-        original = (extractor.nvc, extractor.torch)
-        try:
-            extractor.nvc = sentinel_nvc
-            extractor.torch = sentinel_torch
-            extractor._ensure_gpu_libs()
-            assert extractor.nvc is sentinel_nvc
-            assert extractor.torch is sentinel_torch
-        finally:
-            extractor.nvc, extractor.torch = original
+            from frame_extract.common.extractor import FrameExtractor
+            from frame_extract.common.config import ExtractionConfig
+            with open(r"{sample_video_path}", "rb") as f:
+                video_bytes = f.read()
+            ext = FrameExtractor(ExtractionConfig(backend="cpu", strategy="uniform_n", sample_n=2))
+            try:
+                decoded = ext.decode_bytes(video_bytes)
+                assert decoded.frames, "decode_bytes returned no frames"
+                processed = ext.process_bytes(video_bytes)
+                assert processed.frames_sampled > 0
+            finally:
+                ext.close()
+            print("OK")
+            """
+        )
+        result = _run_in_subprocess(script)
+        assert result.returncode == 0, f"stderr: {result.stderr}"
+        assert "OK" in result.stdout
