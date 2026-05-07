@@ -4,6 +4,17 @@ VVP 作业跑起来依赖 OSS 上的 3 个 artifact。本文只讲怎么产出�
 
 > https://flink-cn-beijing.data.aliyun.com/web/a2278d04b3514b/zh/#/workspaces/a2278d04b3514b/namespaces/test-resouce-default/operations/stream/821df308-62ce-468c-a008-254b4a565b10/configuration
 
+## 前置条件：构建机 SSH 私钥
+
+本文命令通过 SSH 私钥连接构建机 `8.218.167.204`，下面所有 `ssh -i $YUBO_SSH_KEY` / `scp -i $YUBO_SSH_KEY` 都依赖 `YUBO_SSH_KEY` 环境变量指向你本地的 key。如需获取 key，联系 @予博。
+
+```bash
+export YUBO_SSH_KEY=~/.ssh/yubo.pem   # 或你实际放置 key 的路径
+chmod 600 "$YUBO_SSH_KEY"             # 首次设置时执行一次
+```
+
+后续示例若直接复制粘贴，请确保当前 shell 已 `export` 了该变量；否则会得到 `Permission denied (publickey)`。
+
 ## Artifact 一览
 
 env tar + wrapper tar **必须配对**（wrapper 内 `lib` symlink 目标硬编码 sibling env tar 名）：
@@ -36,7 +47,7 @@ env tar + wrapper tar **必须配对**（wrapper 内 `lib` symlink 目标硬编�
 > ```
 
 ```bash
-ssh -i /Users/steven/secrurity/yubo.pem root@8.218.167.204
+ssh -i $YUBO_SSH_KEY root@8.218.167.204
 
 # (可选) 增/删/升级包
 /root/yubo/nv-demo-env/bin/pip install <package>
@@ -53,7 +64,7 @@ cp -a /root/common/.venv/lib/python3.11/site-packages/pyflink/dataframe \
 exit
 
 # scp 回本地（项目根）
-scp -i /Users/steven/secrurity/yubo.pem \
+scp -i $YUBO_SSH_KEY \
   root@8.218.167.204:/root/yubo/nv-demo-env-gpu.tar.gz \
   ./nv-demo-env-gpu.tar.gz
 ```
@@ -79,10 +90,10 @@ TypeError: udf() got an unexpected keyword argument 'concurrency'
 ```bash
 # 0. 拉 patched pyflink 全套（dataframe + table/udf.py 等）
 mkdir -p /tmp/pyflink-patches
-scp -i /Users/steven/secrurity/yubo.pem -r \
+scp -i $YUBO_SSH_KEY -r \
     root@8.218.167.204:/root/common/.venv/lib/python3.11/site-packages/pyflink/dataframe \
     /tmp/pyflink-patches/
-scp -i /Users/steven/secrurity/yubo.pem \
+scp -i $YUBO_SSH_KEY \
     root@8.218.167.204:/root/common/.venv/lib/python3.11/site-packages/pyflink/table/udf.py \
     /tmp/pyflink-patches/table_udf.py
 
@@ -130,14 +141,29 @@ pigz -dc nv-demo-env-gpu.tar.gz.new | tar -t 2>/dev/null | grep -q "pyflink/data
 > cp "$SRC/table/udf.py" "$DST/table/udf.py"
 > ```
 >
-> 验证：`/root/yubo/nv-demo-env-cpu/bin/python3.11 -c "import pyflink.dataframe as pf; @pf.udf(return_dtype=pf.DataType.string()); def f(x): return x; print('OK')"`。
+> 验证（仅检查 `pyflink.dataframe` 已注入）：
+>
+> ```bash
+> /root/yubo/nv-demo-env-cpu/bin/python3.11 -c "import pyflink.dataframe; print('OK')"
+> ```
+>
+> 如果还想验 patched `table/udf.py` 接受新 kwargs（`concurrency` 等），用 heredoc：
+>
+> ```bash
+> /root/yubo/nv-demo-env-cpu/bin/python3.11 <<'PY'
+> import pyflink.dataframe as pf
+> @pf.udf(return_dtype=pf.DataType.string(), concurrency=1)
+> def f(x): return x
+> print('OK')
+> PY
+> ```
 >
 > **额外：`scripts/run_python.sh` 必须 prepend `$ENV_DIR/lib/python3.11/site-packages` 到 PYTHONPATH** —— VVP 镜像 `/flink/opt/python/pyflink.zip` 早于 env，会先 import 旧 `pyflink.table.udf`，导致 `dataframe.udf → table.udf(concurrency=...) → TypeError`。如果未来内部把 dataframe 子包发到 PyPI 且 image 自带 patched table/udf，可删除此步骤。
 
 首次创建（已就位则跳过）：
 
 ```bash
-ssh -i /Users/steven/secrurity/yubo.pem root@8.218.167.204
+ssh -i $YUBO_SSH_KEY root@8.218.167.204
 
 /root/yubo/miniconda3/bin/conda create -y -p /root/yubo/nv-demo-env-cpu python=3.11
 /root/yubo/nv-demo-env-cpu/bin/pip install conda-pack
@@ -173,7 +199,7 @@ cp -a /root/common/.venv/lib/python3.11/site-packages/pyflink/dataframe \
 exit
 
 # scp 回本地（项目根）
-scp -i /Users/steven/secrurity/yubo.pem \
+scp -i $YUBO_SSH_KEY \
   root@8.218.167.204:/root/yubo/nv-demo-env-cpu.tar.gz \
   ./nv-demo-env-cpu.tar.gz
 ```
@@ -213,7 +239,7 @@ CPU 与 GPU 各打一份 wrapper，区别仅在内部 `lib` symlink 目标：GPU
 
 ```bash
 # 一次性，已做过的话跳过
-ssh -i /Users/steven/secrurity/yubo.pem root@8.218.167.204
+ssh -i $YUBO_SSH_KEY root@8.218.167.204
 mkdir -p /root/yubo/glibc-2.35-staging && cd /root/yubo/glibc-2.35-staging
 wget http://archive.ubuntu.com/ubuntu/pool/main/g/glibc/libc6_2.35-0ubuntu3.13_amd64.deb
 ar x libc6_*.deb && mkdir extracted
@@ -229,23 +255,23 @@ exit
 # 决定 wrapper 内 lib symlink 目标。
 
 # GPU wrapper
-ssh -i /Users/steven/secrurity/yubo.pem root@8.218.167.204 \
+ssh -i $YUBO_SSH_KEY root@8.218.167.204 \
   'bash /root/yubo/scripts/build_wrapper_tgz.sh \
      /root/yubo/nv-demo-wrapper-gpu.tar.gz \
      /root/yubo/glibc-2.35-staging/extracted \
      nv-demo-env-gpu.tar.gz'
 
 # CPU wrapper
-ssh -i /Users/steven/secrurity/yubo.pem root@8.218.167.204 \
+ssh -i $YUBO_SSH_KEY root@8.218.167.204 \
   'bash /root/yubo/scripts/build_wrapper_tgz.sh \
      /root/yubo/nv-demo-wrapper-cpu.tar.gz \
      /root/yubo/glibc-2.35-staging/extracted \
      nv-demo-env-cpu.tar.gz'
 
-scp -i /Users/steven/secrurity/yubo.pem \
+scp -i $YUBO_SSH_KEY \
   root@8.218.167.204:/root/yubo/nv-demo-wrapper-gpu.tar.gz \
   ./nv-demo-wrapper-gpu.tar.gz
-scp -i /Users/steven/secrurity/yubo.pem \
+scp -i $YUBO_SSH_KEY \
   root@8.218.167.204:/root/yubo/nv-demo-wrapper-cpu.tar.gz \
   ./nv-demo-wrapper-cpu.tar.gz
 ```
