@@ -58,6 +58,7 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
     private final boolean ffmpegDebug;
 
     private volatile boolean isRunning = true;
+    private volatile FFmpegFrameGrabber activeGrabber;
     // Timestamp alignment: record wall time and timecode when first clip arrives
     private long firstClipWallTimeMillis = -1;
     private long firstClipTimecode = -1;
@@ -119,15 +120,14 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
      */
     private boolean runGrabberSession(SourceContext<RowData> ctx, boolean recoverMode)
             throws Exception {
-        FFmpegFrameGrabber grabber = null;
         ClipCollector clipCollector = null;
         try {
-            grabber = createGrabber();
-            grabber.start();
+            this.activeGrabber = createGrabber();
+            this.activeGrabber.start();
             LOG.info("Started HLS grabber for URL: {}", url);
             clipCollector =
                     new ClipCollector(
-                            grabber,
+                            this.activeGrabber,
                             clipDuration,
                             videoQuality,
                             videoPreset,
@@ -135,9 +135,9 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
                             videoGopSize);
 
             while (isRunning) {
-                Frame frame = grabber.grab();
+                Frame frame = this.activeGrabber.grab();
                 if (frame == null) {
-                    frame = waitForFrameWithTolerance(grabber);
+                    frame = waitForFrameWithTolerance(this.activeGrabber);
                     if (frame == null) {
                         // cancel() raced us inside waitForFrameWithTolerance —
                         // treat as clean exit so run() breaks immediately
@@ -171,8 +171,10 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
             LOG.error("Grabber error (will reconnect): url={}", url, e);
             return false;
         } finally {
+            FFmpegFrameGrabber g = this.activeGrabber;
+            this.activeGrabber = null;
             closeQuietly(clipCollector, "clipCollector");
-            stopQuietly(grabber);
+            stopQuietly(g);
         }
     }
 
@@ -296,6 +298,13 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
     @Override
     public void cancel() {
         isRunning = false;
+        FFmpegFrameGrabber g = this.activeGrabber;
+        if (g != null) {
+            try {
+                g.stop();
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     /** Holds the collected clip data. */
