@@ -343,9 +343,10 @@ def main() -> None:
             video_bytes          BYTES,
             original_audio_bytes BYTES
         ) WITH (
-            'connector'     = 'mediastream',
-            'source.url'    = '{source_url}',
-            'clip.duration' = '{clip_duration}'
+            'connector'           = 'mediastream',
+            'source.url'          = '{source_url}',
+            'clip.duration'       = '{clip_duration}',
+            'source.auto-recover' = 'true'
         )
     """)
     # ⚠️ CRITICAL: pin the connector to a single physical operator.
