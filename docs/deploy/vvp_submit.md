@@ -277,7 +277,6 @@ VVP 表单字段、`python.executable` / `python.archives` 取值、运行参数
 | `NV_CLIP_DURATION` | `10 s` | HLS 源切段时长 |
 | `NV_SOURCE_URL` | （必填） | 上游 HLS m3u8 URL |
 | `NV_SINK_URL` | （必填） | 下游 RTMP URL |
-| `NV_HLS_AUTO_RECOVER` | `false` | `true`/`1`/`yes` 时 job.py 给 source DDL 注入 `'source.auto-recover'='true'`；启用 grab-null tolerance + 重连 |
 | `NV_LLM_API_KEY` | （必填） | commentary 阶段 LLM 调用 |
 | `BAILIAN_APIKEY` | （必填） | TTS 调用（dashscope） |
 | **`NV_SUBTITLE_ENABLED`** | **`0`** | **`1` 启用字幕**：TTS 切到 CosyVoice 拉字级时间戳，mux 增加 cues 列与字幕处理 |
