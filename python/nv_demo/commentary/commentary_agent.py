@@ -14,6 +14,7 @@ from flink_agents.api.resource import ResourceDescriptor, ResourceName, Resource
 from flink_agents.api.runner_context import RunnerContext
 
 from nv_demo.commentary.config import LLM_CONNECTION, CommentaryConfig
+from nv_demo.commentary.frame_summary import select_top_event_frames
 from nv_demo.timing import log_timing as _log_timing
 
 
@@ -47,6 +48,19 @@ _SYSTEM_PROMPT = """\
 - 提及"帧"、"Frame"、"画面"等技术术语"""
 
 _CHARS_PER_SECOND = 3.5
+
+
+def _row_get_optional(row, key, default):
+    """Read `key` from a PyFlink Row; fall back to `default` if missing.
+
+    PyFlink Row has no .get(); this helper masks the difference between rows
+    that carry a column (when generate_commentary is invoked with cmd_df) and
+    rows that don't (when cmd_df is None and merge_commands is bypassed).
+    """
+    try:
+        return row[key]
+    except (KeyError, ValueError, IndexError, AttributeError):
+        return default
 
 
 def _estimate_segment_duration_s(
@@ -136,7 +150,7 @@ class CommentaryAgent(Agent):
         )
 
     def _generate_action(event: InputEvent, ctx: RunnerContext) -> None:
-        """Format timeline and send chat request."""
+        """Format timeline + history + commands and send chat request."""
         segment = event.input
         ctx.short_term_memory.set("segment_id", segment["segment_id"])
         ctx.short_term_memory.set("segment_start_ts", segment["segment_start_ts"])
@@ -145,6 +159,9 @@ class CommentaryAgent(Agent):
         frame_descriptions = segment["frame_descriptions"]
         if isinstance(frame_descriptions, str):
             frame_descriptions = json.loads(frame_descriptions)
+        # Stash for _collect_action so it can append to prev_frame_descs.
+        ctx.short_term_memory.set("current_frame_descs", frame_descriptions)
+
         duration_s = _estimate_segment_duration_s(
             segment["segment_start_ts"], segment["segment_end_ts"], frame_descriptions
         )
@@ -153,24 +170,82 @@ class CommentaryAgent(Agent):
         char_max = int(target_chars * 1.2)
 
         timeline = _format_timeline(frame_descriptions)
-        length_hint = f"\n\n本段视频时长约 {duration_s:.0f} 秒，请将解说词控制在 {char_min}-{char_max} 个中文字符之间（约 {target_chars} 字）。"
+        length_hint = (
+            f"\n\n本段视频时长约 {duration_s:.0f} 秒，"
+            f"请将解说词控制在 {char_min}-{char_max} 个中文字符之间（约 {target_chars} 字）。"
+        )
 
-        # Add previous commentary as context to avoid repetition
+        # Rolling history: previous commentary scripts (existing).
         prev_scripts = ctx.short_term_memory.get("prev_scripts") or []
         history_hint = ""
         if prev_scripts:
             history_text = "\n".join(f"- {s}" for s in prev_scripts)
-            history_hint = f"\n\n前几段已播出的解说词（不要重复这些内容）：\n{history_text}"
+            history_hint = (
+                f"\n\n前几段已播出的解说词（不要重复这些内容）：\n{history_text}"
+            )
+
+        # Rolling history: previous frame_descriptions (top events) for "刚才" anchoring.
+        prev_fds = ctx.short_term_memory.get("prev_frame_descs") or []
+        prev_fd_hint = ""
+        if prev_fds:
+            prev_fd_blocks = []
+            for i, fd_list in enumerate(prev_fds, 1):
+                lines = [
+                    f"  - [seq={fd.get('frame_seq')}] "
+                    f"{','.join(fd.get('event_type') or []) or 'live'}: "
+                    f"{fd.get('description', '')}"
+                    for fd in fd_list
+                ]
+                prev_fd_blocks.append(f"段-{i}:\n" + "\n".join(lines))
+            prev_fd_hint = (
+                "\n\n前几段的画面 timeline 摘要（用于回答"
+                "“刚才”/“前面”等引用类问题）：\n"
+                + "\n\n".join(prev_fd_blocks)
+            )
+
+        # User-supplied style preference (B-class command).
+        style_state = (_row_get_optional(segment, "style_state", "") or "").strip()
+        style_hint = (
+            f"\n\n用户指定的风格偏好：{style_state}"
+            if style_state else ""
+        )
+
+        # Pending user questions (A-class commands) — answer first, then commentary.
+        pending_questions = list(_row_get_optional(segment, "pending_questions", []) or [])
+        question_hint = ""
+        question_directive = ""
+        if pending_questions:
+            qs_text = "\n".join(f"{i}. {q}" for i, q in enumerate(pending_questions, 1))
+            question_hint = (
+                f"\n\n用户提的问题（请先用 1-2 句简短回答，再切回正常解说当前段画面）：\n"
+                f"{qs_text}"
+            )
+            question_directive = (
+                "\n\n注意：本段开头先简短回答用户问题，"
+                "再继续叙述当前段的比赛画面。回答要自然衔接，"
+                "不要使用“现在回答你的问题”这类机械措辞。"
+                "总字数预算保持原约束，回答+解说一起控制在范围内。"
+            )
+
+        user_message = (
+            timeline
+            + length_hint
+            + style_hint
+            + history_hint
+            + prev_fd_hint
+            + question_hint
+            + question_directive
+        )
 
         messages = [
             ChatMessage(role=MessageRole.SYSTEM, content=_SYSTEM_PROMPT),
-            ChatMessage(role=MessageRole.USER, content=timeline + length_hint + history_hint),
+            ChatMessage(role=MessageRole.USER, content=user_message),
         ]
         ctx.short_term_memory.set("req_sent_at", time.perf_counter())
         ctx.send_event(ChatRequestEvent(model=_COMMENTARY_MODEL, messages=messages))
 
     def _collect_action(event: ChatResponseEvent, ctx: RunnerContext) -> None:
-        """Emit output with generated commentary."""
+        """Emit output with generated commentary; update rolling history."""
         call_latency = time.perf_counter() - ctx.short_term_memory.get("req_sent_at")
         timing_log_path = ctx.get_action_config_value("timing_log_path")
         _log_timing(
@@ -179,13 +254,24 @@ class CommentaryAgent(Agent):
             call_latency,
             timing_log_path,
         )
-        # Save commentary to history for next segment's context
+
         commentary_script = event.response.content
+
+        # Update prev_scripts (existing).
         prev_scripts = ctx.short_term_memory.get("prev_scripts") or []
         prev_scripts.append(commentary_script)
         if len(prev_scripts) > 5:
             prev_scripts = prev_scripts[-5:]
         ctx.short_term_memory.set("prev_scripts", prev_scripts)
+
+        # Update prev_frame_descs (new): top-5 event frames per segment, last 5 segments.
+        current_fds = ctx.short_term_memory.get("current_frame_descs") or []
+        truncated = select_top_event_frames(current_fds, k=5)
+        prev_fds = ctx.short_term_memory.get("prev_frame_descs") or []
+        prev_fds.append(truncated)
+        if len(prev_fds) > 5:
+            prev_fds = prev_fds[-5:]
+        ctx.short_term_memory.set("prev_frame_descs", prev_fds)
 
         ctx.send_event(
             OutputEvent(

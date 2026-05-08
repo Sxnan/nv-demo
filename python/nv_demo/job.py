@@ -375,6 +375,38 @@ def main() -> None:
     )
     source_segments = pf.from_table(_source_table_pinned)
 
+    # ── Command source (optional; gated on NV_COMMAND_SOCKET) ─────────────
+    # PyFlink's built-in socketTextStream is an unbounded Java SourceFunction.
+    # Lines (`<type>\t<text>`) sent over the socket arrive mid-pipeline and
+    # reach CommandMergeFunction in real time. Reach the Java method through
+    # py4j since PyFlink doesn't expose it on the Python DataStream API.
+    # When NV_COMMAND_SOCKET isn't set, leave cmd_df=None so
+    # generate_commentary bypasses merge_commands entirely.
+    #
+    # stream_id ties every command and segment to the live source they belong
+    # to (CoProcess keys both streams by it). Single-stream demo: default to
+    # NV_STREAM_ID env, fall back to a stable derivative of NV_SOURCE_URL.
+    stream_id = os.getenv("NV_STREAM_ID") or source_url.rsplit("/", 1)[-1] or "default"
+    sock_spec = os.getenv("NV_COMMAND_SOCKET")
+    if sock_spec:
+        from pyflink.datastream import DataStream
+        from nv_demo.command_source import COMMAND_TYPE_INFO, ParseSocketLineFlatMap
+        host, port_str = sock_spec.split(":")
+        # Reach into the underlying Java env via py4j — PyFlink doesn't expose
+        # socketTextStream on its Python DataStream API. The 4-arg overload
+        # takes (host, port, delimiter, maxNumRetries); -1 = infinite retries
+        # so the source survives nc/socat restarts on the producer side.
+        j_str_ds = env._j_stream_execution_environment.socketTextStream(
+            host, int(port_str), "\n", -1,
+        )
+        cmd_ds = (
+            DataStream(j_data_stream=j_str_ds)
+            .flat_map(ParseSocketLineFlatMap(stream_id), output_type=COMMAND_TYPE_INFO)
+        )
+        cmd_df = pf.from_table(t_env.from_data_stream(cmd_ds))
+    else:
+        cmd_df = None
+
     t_env.execute_sql(f"""
         CREATE TABLE encoded_output (
             segment_id          STRING,
@@ -468,7 +500,9 @@ def main() -> None:
 
     # ── Generate commentary ───────────────────────────────────────────────────
 
-    commentary_df = generate_commentary(agents_env, agent_inputs, commentary_config)
+    commentary_df = generate_commentary(
+        agents_env, agent_inputs, cmd_df, commentary_config, stream_id=stream_id,
+    )
 
     # ── Synthesize audio (with JSONL logging) ────────────────────────────────
     # log_commentary_udf is a pass-through that writes to JSONL as a

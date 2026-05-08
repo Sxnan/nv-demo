@@ -292,6 +292,47 @@ segment_end_ts TIMESTAMP_LTZ(3),
 encoded_video_bytes BYTES
 ```
 
+## 可选：交互式解说（用户文本输入）
+
+支持两类命令：
+
+- `question`：一次性提问。挂在 `pending_questions` 队列里，**下一个进入 commentary
+  阶段的 segment** 取走并在解说开头先简短回答（list state，FIFO，drain-once）
+- `style`：风格指令，覆盖 `style_state`，影响**之后所有 segment** 直到下次 style 命令
+  覆盖（value state，latest-wins）
+
+接入方式：用 `NV_COMMAND_SOCKET=host:port` 启用。job 用 PyFlink 内置
+socketTextStream（unbounded Java SourceFunction），监听 `<type>\t<text>` 行，
+pipeline 跑起来之后任意时刻发送都能被下一个 segment 看到。
+
+可选 `NV_STREAM_ID=<id>` 指定这条 job 处理的直播源标识符（CoProcess 用它把
+seg / cmd 状态隔离到对应直播源）。不设置时从 `NV_SOURCE_URL` 末段派生一个
+稳定 ID。多直播源场景下需要每条 job 一个独立的 stream_id。
+
+```bash
+# Terminal 1: 起一个监听器（job 启动前先起）
+mkfifo /tmp/cmd_pipe                              # 一次性，已有可跳过
+nc -l 9999 < /tmp/cmd_pipe &
+
+# Terminal 2: 启动 job
+NV_COMMAND_SOCKET=127.0.0.1:9999 uv run python main.py
+
+# Terminal 3: 演示用——按 TSV 里的 offset 时序回放
+./examples/cmd_socket_replay.sh examples/sample_commands.tsv > /tmp/cmd_pipe
+
+# 或者随手发一条
+printf "question\t现在比分多少？\n" > /tmp/cmd_pipe
+```
+
+### 命令格式
+
+socket 上每行 `<type>\t<text>`，`#` 开头的行视为注释。replay 用的 TSV
+（`python/examples/sample_commands.tsv`）多一列 offset：
+`<offset_seconds>\t<type>\t<text>`，由 `cmd_socket_replay.sh` 按 offset 时序
+转写到 socket。
+
+不设置 `NV_COMMAND_SOCKET` 时，pipeline 行为等价于无交互的现有实现。
+
 ## 当前仓库
 
 当前仓库已实现视频音频合轨功能，其他模块仍为 POC 骨架。

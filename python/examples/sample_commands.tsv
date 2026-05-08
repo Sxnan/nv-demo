@@ -1,0 +1,16 @@
+# offset_seconds	type	text
+#
+# Replay TSV consumed by examples/cmd_socket_replay.sh.
+# - offset_seconds: seconds since replay-helper start (helper sleeps to honor)
+# - type: "question" (one-shot Q&A) or "style" (latest-wins style override)
+#
+# Pipe through to a job launched with NV_COMMAND_SOCKET=127.0.0.1:9999, e.g.:
+#   nc -l 9999 < /tmp/cmd_pipe &
+#   NV_COMMAND_SOCKET=127.0.0.1:9999 python main.py &
+#   ./examples/cmd_socket_replay.sh examples/sample_commands.tsv > /tmp/cmd_pipe
+0.0	style	用稳重平衡的播报语气，事实优先，避免堆叠形容词
+15.0	question	刚才那个进球是谁打进的？
+30.0	style	加入一些紧张激情的色彩，但保持事实
+55.0	question	现在的比分是多少？
+80.0	question	红黄牌的判罚是否合理？
+120.0	style	切回平静风格

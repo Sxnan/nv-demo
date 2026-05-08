@@ -1,7 +1,7 @@
 """commentary — two-stage sports video commentary pipeline.
 
 Public API:
-    generate_commentary(agents_env, source_df, config) -> DataFrame
+    generate_commentary(agents_env, source_df, cmd_df, config, stream_id) -> DataFrame
 """
 import json
 
@@ -25,17 +25,25 @@ def _validate_fds_udf(fds_json):
 def generate_commentary(
     agents_env: AgentsExecutionEnvironment,
     source_df: pf.DataFrame,
+    cmd_df,  # pf.DataFrame | None
     config: CommentaryConfig,
+    stream_id: str = "default",
 ) -> pf.DataFrame:
     """Transform a DataFrame of video segments into a DataFrame of commentary scripts.
 
-    Pipeline: frame_description UDF → validate UDF → CommentaryAgent
+    Pipeline: frame_description UDF → validate UDF → (optional) command merge → CommentaryAgent.
 
     Args:
         agents_env: flink-agents execution environment (LLM connection already registered).
         source_df: upstream DataFrame; each row must contain:
             segment_id, segment_start_ts, segment_end_ts, frames.
+        cmd_df: user-command DataFrame with columns
+            stream_id, cmd_id, cmd_proc_time, type, text.
+            Pass None to skip command merge.
         config: commentary pipeline configuration.
+        stream_id: live-source identifier this job is processing. CoProcess
+            keys both seg and cmd streams by this value. Default "default" is
+            fine for single-stream demos.
 
     Returns:
         DataFrame with columns:
@@ -76,10 +84,27 @@ def generate_commentary(
         _validate_fds_udf(pf.col("frame_descriptions"))
     )
 
-    # ── Step 3: Commentary (flink-agents) ─────────────────────────────────
+    # ── Step 3: Command merge (only when cmd_df is provided) ──────────────
+    # CommentaryAgent reads pending_questions/style_state via _row_get_optional;
+    # missing columns are tolerated (default to None → "" / []) on the bypass
+    # path where validated_df doesn't go through merge_commands.
+    if cmd_df is None:
+        enriched_df = validated_df
+    else:
+        from nv_demo.commentary.command_merge import merge_commands
+        enriched_df = merge_commands(validated_df, cmd_df, t_env, stream_id)
+
+    # ── Step 4: Commentary (flink-agents) ─────────────────────────────────
+    # key_selector partitions short_term_memory (prev_scripts, prev_frame_descs,
+    # current_frame_descs) by stream_id, matching how merge_commands keys its
+    # ValueState/ListState. Closure captures the job-level stream_id since
+    # validated_df doesn't always carry stream_id as a column on the bypass
+    # path (cmd_df=None). Single-stream demo: same as a constant; multi-stream
+    # would also need to plumb stream_id through validated_df and switch to
+    # `lambda x: x.stream_id`.
     commentary_stream = (
         agents_env
-        .from_table(validated_df.to_table(), key_selector=lambda x: "stream")
+        .from_table(enriched_df.to_table(), key_selector=lambda _: stream_id)
         .apply(CommentaryAgent(config))
         .to_datastream()
     )
