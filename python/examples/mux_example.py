@@ -16,20 +16,9 @@
 
 ## 环境要求
 
-**重要**: 本示例依赖 NVIDIA GPU 环境，需要安装以下组件：
-
-1. NVIDIA GPU 驱动
-2. CUDA Toolkit
-3. PyNvVideoCodec 库
-
-安装 PyNvVideoCodec:
+仅需 PyAV，无 GPU 依赖，适用于所有平台。
 ```bash
-pip install PyNvVideoCodec
-```
-
-或在 pyproject.toml 中已配置，直接运行:
-```bash
-uv sync
+pip install av
 ```
 
 ## 使用方式
@@ -91,7 +80,7 @@ from pyflink.table import DataTypes, StreamTableEnvironment
 from pyflink.table.expressions import col
 from pyflink.table.udf import udf
 
-from operators.mux_udf import MuxConfig, create_mux_video_audio_udf
+from nv_demo.mux_udf import MuxConfig, create_mux_video_audio_udf
 
 
 # ── UDF: 读取文件 ────────────────────────────────────────────────────────────
@@ -251,7 +240,7 @@ def main() -> None:
     result = (
         mux_inputs
         # 合轨视频和音频
-        .add_columns(mux_video_audio_udf(col("video_bytes"), col("generated_audio_bytes")).alias("encoded_video_bytes"))
+        .add_columns(mux_video_audio_udf(col("segment_id"), col("video_bytes"), col("generated_audio_bytes")).alias("encoded_video_bytes"))
         # 保存输出文件
         .add_columns(save_video_udf(col("encoded_video_bytes"), col("output_filename")).alias("file_path"))
         .select(

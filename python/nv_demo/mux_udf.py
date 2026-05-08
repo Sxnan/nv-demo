@@ -1,5 +1,45 @@
 # -*- coding: utf-8 -*-
-"""视频音频合轨 UDF — 基于 PyAV (FFmpeg) remux + 可选 mov_text 字幕轨 / burn-in。
+"""
+视频音频合轨UDF模块
+
+## 实现说明
+
+本模块基于 PyAV (FFmpeg Python 绑定) 实现 remux 合轨 + 可选 mov_text 字幕轨 / burn-in。纯 CPU 运算，无 GPU 依赖。
+
+### 为什么不用 PyNvVideoCodec / GPU 加速？
+
+经过对 PyNvVideoCodec 官方文档和 API 的详细调研，结论如下：
+
+1. **remux 不涉及编解码，GPU 无加速收益**
+   本 UDF 的操作是将已编码的视频流（H.264 等）和音频流（AAC 等）按时间戳交织
+   重新封装到 mp4 容器。整个过程是纯容器级操作（packet 搬运 + 排序），没有像素
+   运算或编解码计算，GPU 擅长的并行计算在此场景无用武之地。
+
+2. **PyNvVideoCodec 不提供独立的 Mux API**
+   PyNvVideoCodec 的 Python API 仅暴露 Demuxer、Decoder、Encoder、Transcoder
+   四个模块，无 ``CreateMuxer`` 或 ``mux()`` 等独立封装接口。官方文档明确说明：
+   *"PyNvVideoCodec uses the FFmpeg binaries for demuxing and muxing of audio
+   and video content."* —— 即其底层 mux 也是调用 FFmpeg（CPU），并非 GPU 加速。
+
+3. **PyNvVideoCodec 的 API 形态不匹配本用例**
+   - Transcoder 的 ``segmented_transcode(start, end)`` 能保留/复制输入文件中的音频
+     流，但输入必须是**已包含音频的完整视频文件路径**，不接受分离的音视频字节流。
+   - Demuxer 仅提取视频 packet，不暴露音频流。
+   - Encoder 仅接受原始视频帧（NV12/YUV/RGB），输出纯视频裸流，无音频编码功能。
+   本 UDF 的输入是"无音频视频字节 + 独立音频字节"，PyNvVideoCodec 的 API 设计不
+   覆盖此用例。
+
+4. **PyAV 不支持 GPU 硬件加速**
+   PyAV 官方将硬件加速列为 UNSUPPORTED FEATURES。原因：硬件加速主要面向播放
+   场景，现代 CPU 软解并不更慢，且 GPU 解码后帧需拷回 CPU 内存引入额外开销。
+
+综上，无论是否有 GPU 环境，remux 合轨最终都是 CPU + FFmpeg 完成。本模块选择
+PyAV 是最直接且正确的方案。
+
+## 环境要求
+
+仅需 ``pip install av``，无 GPU 依赖，适用于所有平台（macOS / Linux / Windows）。
+"""
 
 两种 UDF 入口共用同一份核心 ``mux_video_audio_with_subtitle`` 实现：
   - ``create_mux_video_audio_udf(config)``           — 3 参数（master 兼容签名）
