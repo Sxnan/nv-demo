@@ -9,7 +9,8 @@ from flink_agents.api.resource import ResourceDescriptor, ResourceName
 LLM_CONNECTION = "llm_connection"
 
 _BAILIAN_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-_DEFAULT_MODEL = "qwen3.5-flash"
+_DEFAULT_FRAME_DESC_MODEL = "qwen3.6-flash"
+_DEFAULT_COMMENTARY_MODEL = "qwen3.6-plus"
 _DEFAULT_MAX_HISTORY = 16
 
 
@@ -51,8 +52,8 @@ class CommentaryConfig:
         return cls(
             llm_api_key=api_key,
             llm_base_url=os.getenv("NV_LLM_BASE_URL", _BAILIAN_BASE_URL),
-            frame_desc_model=os.getenv("NV_COMMENTARY_FRAME_DESC_MODEL", _DEFAULT_MODEL),
-            commentary_model=os.getenv("NV_COMMENTARY_MODEL", _DEFAULT_MODEL),
+            frame_desc_model=os.getenv("NV_COMMENTARY_FRAME_DESC_MODEL", _DEFAULT_FRAME_DESC_MODEL),
+            commentary_model=os.getenv("NV_COMMENTARY_MODEL", _DEFAULT_COMMENTARY_MODEL),
             max_description_history=max_history,
             enable_thinking=enable_thinking,
             timing_log_path=os.getenv("NV_TIMING_LOG_PATH", ""),

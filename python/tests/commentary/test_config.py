@@ -23,8 +23,8 @@ def test_from_env_defaults(monkeypatch):
 
     assert cfg.llm_api_key == "test-key"
     assert cfg.llm_base_url == _BAILIAN_URL
-    assert cfg.frame_desc_model == "qwen3.5-flash"
-    assert cfg.commentary_model == "qwen3.5-flash"
+    assert cfg.frame_desc_model == "qwen3.6-flash"
+    assert cfg.commentary_model == "qwen3.6-plus"
     assert cfg.max_description_history == 16
     assert cfg.enable_thinking is False
 
