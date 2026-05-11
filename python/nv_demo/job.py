@@ -315,8 +315,6 @@ def main() -> None:
             adjust_gpu_memory=float(os.getenv("NV_ADJUST_GPU_MEMORY", "0.4")),
             adjust_max_model_len=int(os.getenv("NV_ADJUST_MAX_MODEL_LEN", "2048")),
             adjust_backend=os.getenv("NV_ADJUST_BACKEND", "auto"),
-            # 音频截断/拼接参数
-            carryover_limit=_parse_optional_float(os.getenv("NV_CARRYOVER_LIMIT")),
             timing_log_path=timing_log_path,
         )
     else:
@@ -335,8 +333,6 @@ def main() -> None:
             adjust_gpu_memory=float(os.getenv("NV_ADJUST_GPU_MEMORY", "0.4")),
             adjust_max_model_len=int(os.getenv("NV_ADJUST_MAX_MODEL_LEN", "2048")),
             adjust_backend=os.getenv("NV_ADJUST_BACKEND", "auto"),
-            # 音频截断/拼接参数
-            carryover_limit=_parse_optional_float(os.getenv("NV_CARRYOVER_LIMIT")),
             timing_log_path=timing_log_path,
         )
 
@@ -350,6 +346,7 @@ def main() -> None:
         enable_subtitle=subtitle_enabled,
         burn_in_subtitle=subtitle_enabled and subtitle_burn_in,
         subtitle_language=os.getenv("NV_SUBTITLE_LANG", "zho"),  # cpu-extract parity
+        carryover_limit=_parse_optional_float(os.getenv("NV_CARRYOVER_LIMIT")),
     )
     if subtitle_enabled:
         mux_video_audio_udf = create_mux_video_audio_with_cues_udf(mux_config)

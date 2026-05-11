@@ -39,7 +39,6 @@ PyAV 是最直接且正确的方案。
 ## 环境要求
 
 仅需 ``pip install av``，无 GPU 依赖，适用于所有平台（macOS / Linux / Windows）。
-"""
 
 两种 UDF 入口共用同一份核心 ``mux_video_audio_with_subtitle`` 实现：
   - ``create_mux_video_audio_udf(config)``           — 3 参数（master 兼容签名）
