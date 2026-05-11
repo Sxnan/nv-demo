@@ -12,9 +12,12 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 from nv_demo.tts.types import TTSResult
+
+if TYPE_CHECKING:
+    from nv_demo.tts.types import VoiceCatalog
 
 
 class TTSProviderError(Exception):
@@ -37,6 +40,20 @@ class TTSProvider(ABC):
         request_id is used for log correlation only; not sent to provider.
         Raises TTSProviderError on retriable failures.
         """
+
+    def get_voice_catalog(self) -> "VoiceCatalog":
+        """返回该 Provider 支持的音色目录。
+
+        默认返回空目录（voice_required=False），表示该模型不需要 voice 参数
+        或音色目录未知。子类应覆写此方法以支持 LLM 音色选择。
+        """
+        from nv_demo.tts.types import VoiceCatalog
+        return VoiceCatalog(
+            provider_name=self.name,
+            voices=[],
+            default_voice="",
+            voice_required=False,
+        )
 
 
 def make_provider(*, provider: str, **kwargs) -> TTSProvider:

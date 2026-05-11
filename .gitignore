@@ -59,14 +59,14 @@ nv-demo-env*/
 nv-demo-wrapper*.tar.gz
 nv-demo-wrapper*.zip
 nv-demo-wrapper*/
- 
+
 # Downloaded model files
 python/asset/
 **/asset/
 .huggingface/
- 
+
 # Model files (compressed archives and extracted directories)
 python/models/
- 
+
 # coding tool configurations
 .qwen/

@@ -341,3 +341,53 @@ socket 上每行 `<type>\t<text>`，`#` 开头的行视为注释。replay 用的
 uv sync
 uv run python main.py
 ```
+
+## 本地模型使用
+
+### 模型管理工具
+
+项目提供 `scripts/model_tool.py` 用于下载和打包 HuggingFace 模型：
+
+```bash
+# 从 HuggingFace 下载模型到本地目录
+python scripts/model_tool.py download Qwen/Qwen2.5-1.5B-Instruct ./models/qwen2.5-1.5b
+
+# 将本地模型目录打包为 tar.gz（便于分发）
+python scripts/model_tool.py pack ./models/qwen2.5-1.5b ./models/qwen2.5-1.5b.tar.gz
+
+# 下载并一步打包
+python scripts/model_tool.py download Qwen/Qwen2.5-1.5B-Instruct ./models/qwen2.5-1.5b.tar.gz
+
+# 查看压缩包内容
+python scripts/model_tool.py info ./models/qwen2.5-1.5b.tar.gz
+```
+
+> 下载时设置 `HF_ENDPOINT=https://hf-mirror.com` 可使用国内镜像加速。
+
+### 在 TTS Demo 中使用本地模型
+
+指定 `--adjust-model-path` 即可使用本地模型，支持目录或压缩包：
+
+```bash
+# 使用本地目录
+python scripts/tts_job_demo.py --target-duration 10 \
+    --adjust-model-path ./models/qwen2.5-1.5b \
+    --adjust-backend transformers-cpu
+
+# 使用压缩包（首次使用时自动解压到同级目录）
+python scripts/tts_job_demo.py --target-duration 10 \
+    --adjust-model-path ./models/qwen2.5-1.5b-instruct.tar.gz \
+    --adjust-backend transformers-cpu
+```
+
+指定 `--adjust-model-path` 后，`--adjust-model` 参数可省略。
+
+### 在主流水线中使用本地模型
+
+通过环境变量 `NV_ADJUST_MODEL_PATH` 指定：
+
+```bash
+export NV_ADJUST_MODEL_PATH=./models/qwen2.5-1.5b-instruct.tar.gz
+export NV_ADJUST_BACKEND=transformers-cpu
+uv run python main.py
+```

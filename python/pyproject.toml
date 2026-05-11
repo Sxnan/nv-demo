@@ -18,6 +18,18 @@ dependencies = [
     "av>=16.1,<18",
     "dashscope>=1.24.6",
     "requests>=2.28.0",
+    # Local text adjustment (vLLM for GPU, transformers as CPU fallback)
+    "vllm>=0.8.0,<0.11.0",
+    "torch>=2.5.0,<2.7.0",
+    "transformers>=4.46.0,<5.0.0",
+    "numpy>=1.26.4,<2.0.0",
+    "psutil>=5.9.0",
+]
+
+[project.optional-dependencies]
+# vLLM CPU 后端在 Intel CPU 上需要 IPEX 加速
+vllm-cpu = [
+    "intel-extension-for-pytorch>=2.5.0",
 ]
 
 [dependency-groups]

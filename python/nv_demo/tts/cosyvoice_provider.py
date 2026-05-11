@@ -16,7 +16,7 @@ from typing import Optional
 
 import requests
 
-from nv_demo.tts.audio_utils import pad_audio, wrap_pcm_as_wav
+from nv_demo.tts.audio_utils import wrap_pcm_as_wav
 from nv_demo.tts.provider import TTSProvider, TTSProviderError
 from nv_demo.tts.sse_parser import (
     aggregate_to_sentence_cues,
@@ -24,7 +24,24 @@ from nv_demo.tts.sse_parser import (
     find_sentence_end,
     parse_sse_stream,
 )
-from nv_demo.tts.types import TTSResult
+from nv_demo.tts.types import TTSResult, VoiceCatalog, VoiceEntry
+
+
+# ── CosyVoice 系统音色目录 ────────────────────────────────────────────────────
+# 注意：CosyVoice 音色列表不完整，仅包含代码中引用过的音色。
+# 如需完整列表，请参考 DashScope 官方文档。
+
+_COSYVOICE_VOICES: list[VoiceEntry] = [
+    VoiceEntry("longanyang", "龙阳阳，沉稳有力的中年男声，适合新闻播报和纪录片解说",
+               ["male", "calm", "professional"]),
+]
+
+_COSYVOICE_CATALOG = VoiceCatalog(
+    provider_name="cosyvoice",
+    voices=_COSYVOICE_VOICES,
+    default_voice="longanyang",
+    voice_required=True,
+)
 
 
 _SSE_ENDPOINT_PATH = "/services/audio/tts/SpeechSynthesizer"
@@ -132,8 +149,7 @@ class CosyVoiceProvider(TTSProvider):
                 f"cosyvoice returned no audio (req={request_id}); {len(events)} events"
             )
         wav = wrap_pcm_as_wav(pcm, sample_rate=self._sample_rate)
-        # CRITICAL: pad with silence to avoid downstream RTMP V/A drift
-        audio_bytes = pad_audio(wav)
+        # 返回原始音频，不做 pad_audio（padding 和截断由 mux_udf 负责）
 
         # Cues: only if word_timestamp_enabled was honored AND sentence_split
         # was requested. Otherwise return None to keep mux on audio-only path.
@@ -150,9 +166,13 @@ class CosyVoiceProvider(TTSProvider):
                     cues = None
 
         return TTSResult(
-            audio_bytes=audio_bytes,
+            audio_bytes=wav,
             cues=cues,
             sample_rate=self._sample_rate,
             audio_codec="pcm_s16le",
             provider_name=self.name,
+            text_used=text,
         )
+
+    def get_voice_catalog(self) -> VoiceCatalog:
+        return _COSYVOICE_CATALOG

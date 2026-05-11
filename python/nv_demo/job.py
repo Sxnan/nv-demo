@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import time
+from typing import Optional
 
 import pyflink.dataframe as pf
 from pyflink.common import Row
@@ -41,6 +42,13 @@ from nv_demo.timing import log_timing
 
 
 # ── UDF declarations ──────────────────────────────────────────────────────────
+
+
+def _parse_optional_float(value: Optional[str]) -> Optional[float]:
+    """Parse optional float string, return None if empty or not set."""
+    if not value:
+        return None
+    return float(value)
 
 
 class _ExtractAndCollectUDF(ScalarFunction):
@@ -297,6 +305,18 @@ def main() -> None:
             enable_subtitle=True,
             word_timestamp_enabled=True,
             instruction=os.getenv("NV_TTS_INSTRUCTION") or None,
+            # 本地文本调整参数
+            adjust_model=os.getenv("NV_ADJUST_MODEL", "Qwen/Qwen2.5-1.5B-Instruct"),
+            adjust_model_path=os.getenv("NV_ADJUST_MODEL_PATH"),
+            enable_text_adjust=os.getenv("NV_ENABLE_TEXT_ADJUST", "true").lower() != "false",
+            adjust_style=os.getenv("NV_ADJUST_STYLE", ""),
+            target_duration=_parse_optional_float(os.getenv("NV_TARGET_DURATION")),
+            chars_per_second=float(os.getenv("NV_CHARS_PER_SECOND", "3.5")),
+            adjust_gpu_memory=float(os.getenv("NV_ADJUST_GPU_MEMORY", "0.4")),
+            adjust_max_model_len=int(os.getenv("NV_ADJUST_MAX_MODEL_LEN", "2048")),
+            adjust_backend=os.getenv("NV_ADJUST_BACKEND", "auto"),
+            # 音频截断/拼接参数
+            carryover_limit=_parse_optional_float(os.getenv("NV_CARRYOVER_LIMIT")),
             timing_log_path=timing_log_path,
         )
     else:
@@ -305,6 +325,18 @@ def main() -> None:
             voice=os.getenv("NV_TTS_VOICE", "Peter"),
             api_key=os.getenv("BAILIAN_APIKEY"),
             enable_subtitle=False,
+            # 本地文本调整参数
+            adjust_model=os.getenv("NV_ADJUST_MODEL", "Qwen/Qwen2.5-1.5B-Instruct"),
+            adjust_model_path=os.getenv("NV_ADJUST_MODEL_PATH"),
+            enable_text_adjust=os.getenv("NV_ENABLE_TEXT_ADJUST", "true").lower() != "false",
+            adjust_style=os.getenv("NV_ADJUST_STYLE", ""),
+            target_duration=_parse_optional_float(os.getenv("NV_TARGET_DURATION")),
+            chars_per_second=float(os.getenv("NV_CHARS_PER_SECOND", "3.5")),
+            adjust_gpu_memory=float(os.getenv("NV_ADJUST_GPU_MEMORY", "0.4")),
+            adjust_max_model_len=int(os.getenv("NV_ADJUST_MAX_MODEL_LEN", "2048")),
+            adjust_backend=os.getenv("NV_ADJUST_BACKEND", "auto"),
+            # 音频截断/拼接参数
+            carryover_limit=_parse_optional_float(os.getenv("NV_CARRYOVER_LIMIT")),
             timing_log_path=timing_log_path,
         )
 

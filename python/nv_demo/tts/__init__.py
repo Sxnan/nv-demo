@@ -14,12 +14,14 @@
 下游 mux UDF 不感知。
 """
 
-from nv_demo.tts.types import Cue, TTSResult, tts_result_data_type
+from nv_demo.tts.types import Cue, TTSResult, VoiceCatalog, VoiceEntry, tts_result_data_type
 from nv_demo.tts.provider import TTSProvider, TTSProviderError, make_provider
 
 __all__ = [
     "Cue",
     "TTSResult",
+    "VoiceCatalog",
+    "VoiceEntry",
     "TTSProvider",
     "TTSProviderError",
     "make_provider",

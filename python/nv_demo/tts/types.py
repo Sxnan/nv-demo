@@ -10,8 +10,43 @@
     （Schema 字段越多序列化代价越大 + schema 演进风险）
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Optional
+
+
+@dataclass(frozen=True)
+class VoiceEntry:
+    """TTS 音色目录中的单个条目。
+
+    name:        模型侧的音色标识（传给 provider 的 voice 参数）
+    description: 人类可读的风格描述（LLM 音色选择的匹配依据）
+    tags:        可选标签，辅助匹配
+    """
+    name: str
+    description: str
+    tags: List[str] = field(default_factory=list)
+
+
+@dataclass
+class VoiceCatalog:
+    """TTS Provider 支持的音色目录。
+
+    provider_name:  Provider 名称（诊断用）
+    voices:         该模型支持的所有音色
+    default_voice:  fallback 默认音色
+    voice_required: 该模型是否必须有 voice 参数
+    """
+    provider_name: str
+    voices: List[VoiceEntry]
+    default_voice: str
+    voice_required: bool = True
+
+    def get_voice(self, name: str) -> Optional[VoiceEntry]:
+        """按名称查找音色（大小写不敏感）。"""
+        for v in self.voices:
+            if v.name.lower() == name.lower():
+                return v
+        return None
 
 
 @dataclass(frozen=True)
@@ -29,17 +64,19 @@ class Cue:
 class TTSResult:
     """TTS provider 的统一输出。Provider 间内部实现差异完全封装。
 
-    audio_bytes:  完整音频字节（已 pad 静音处理过的 WAV / 编码音频，可直送 mux）
+    audio_bytes:  完整音频字节（WAV / 编码音频，未 pad 静音）
     cues:         字幕 cue 列表；None = provider 不支持 / 字幕功能关闭
     sample_rate:  音频采样率（诊断 + 给 mux 截断逻辑参考）
     audio_codec:  音频 codec 名（诊断；mux 端会 PyAV 重新探测）
     provider_name: 诊断用，便于 log 排错
+    text_used:    实际传给 TTS API 的文本（用于 report 和日志，避免二次调用 adjust）
     """
     audio_bytes: bytes
     cues: Optional[List[Cue]]
     sample_rate: int
     audio_codec: str
     provider_name: str
+    text_used: str = ""
 
 
 def tts_result_data_type():
