@@ -63,7 +63,7 @@ def generate_commentary(
         api_key=config.llm_api_key,
         base_url=config.llm_base_url,
         model=config.frame_desc_model,
-        additional_kwargs=config.model_additional_kwargs,
+        additional_kwargs=config.frame_desc_additional_kwargs,
         parallelism=config.frame_desc_parallelism,
         timing_log_path=config.timing_log_path,
     )

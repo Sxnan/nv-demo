@@ -77,8 +77,23 @@ class CommentaryConfig:
 
     @property
     def model_additional_kwargs(self) -> dict:
-        """Extra kwargs passed to the LLM API call (controls thinking mode)."""
+        """Extra kwargs for commentary LLM calls (controls thinking mode).
+
+        Commentary uses the API default temperature for natural-sounding,
+        slightly varied output.
+        """
         return {"extra_body": {"enable_thinking": self.enable_thinking}}
+
+    @property
+    def frame_desc_additional_kwargs(self) -> dict:
+        """Extra kwargs for frame description VLM calls.
+
+        Same as commentary kwargs plus temperature=0 to make the structured
+        event_type / scene_type / description output deterministic. The
+        downstream patcher (event_type_patcher) and offline eval both depend
+        on stable VLM output to produce comparable results.
+        """
+        return {"temperature": 0, "extra_body": {"enable_thinking": self.enable_thinking}}
 
     def connection_descriptor(self) -> ResourceDescriptor:
         """ResourceDescriptor for the OpenAI-compatible LLM connection."""

@@ -88,6 +88,23 @@ def test_model_additional_kwargs_thinking_on():
     assert cfg.model_additional_kwargs == {"extra_body": {"enable_thinking": True}}
 
 
+def test_frame_desc_additional_kwargs_pins_temperature_zero():
+    """Frame description must be deterministic so the patcher's keyword
+    rules and offline eval produce stable, comparable results."""
+    cfg = _make_cfg(enable_thinking=False)
+    assert cfg.frame_desc_additional_kwargs == {
+        "temperature": 0,
+        "extra_body": {"enable_thinking": False},
+    }
+
+
+def test_commentary_kwargs_does_not_pin_temperature():
+    """Commentary intentionally uses API default temperature for natural,
+    slightly varied output. Don't accidentally pin it to 0."""
+    cfg = _make_cfg(enable_thinking=False)
+    assert "temperature" not in cfg.model_additional_kwargs
+
+
 def test_connection_descriptor_fields():
     from flink_agents.api.resource import ResourceDescriptor
     cfg = _make_cfg(
