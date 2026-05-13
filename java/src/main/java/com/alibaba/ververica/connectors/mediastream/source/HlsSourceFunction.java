@@ -448,7 +448,7 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
             videoRecorder.setFormat("mp4");
             // Move moov metadata to the start
             videoRecorder.setOption("movflags", "faststart");
-            videoRecorder.setVideoCodecName("libx264");
+            videoRecorder.setVideoCodecName("libopenh264");
             videoRecorder.setPixelFormat(avutil.AV_PIX_FMT_YUV420P);
             videoRecorder.setFrameRate(videoFrameRate > 0 ? videoFrameRate : 25);
             // Use CRF for quality-based encoding (0=lossless, 23=default, 51=worst)
