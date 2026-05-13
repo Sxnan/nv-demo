@@ -70,8 +70,15 @@ def sample_subset(
     replay_events: list[LabeledEvent],
     n_empty: int,
     n_replay: int,
+    n_event: int | None = None,
     seed: int = 42,
 ) -> list[EvalSegment]:
+    """Sample a subset of segments by category.
+
+    n_event=None → include ALL event segments (default for event-recall focus).
+    n_event=int  → sample at most n_event event segments (for prod-realistic
+                    distribution where event windows are a minority).
+    """
     rng = random.Random(seed)
 
     event_seg_keys = set()
@@ -95,10 +102,14 @@ def sample_subset(
                    and (s.half, s.start_ms) not in event_seg_keys]
     rng.shuffle(replay_only)
 
+    event_pool = [s for s in segs if (s.half, s.start_ms) in event_seg_keys]
+    if n_event is not None:
+        rng.shuffle(event_pool)
+        event_pool = event_pool[:n_event]
+
     sampled: list[EvalSegment] = []
-    for s in segs:
-        if (s.half, s.start_ms) in event_seg_keys:
-            sampled.append(EvalSegment(s.half, s.start_ms, s.end_ms, s.video_path, "event"))
+    for s in event_pool:
+        sampled.append(EvalSegment(s.half, s.start_ms, s.end_ms, s.video_path, "event"))
     for s in replay_only[:n_replay]:
         sampled.append(EvalSegment(s.half, s.start_ms, s.end_ms, s.video_path, "replay"))
     for s in empty_pool[:n_empty]:

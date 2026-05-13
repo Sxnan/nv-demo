@@ -15,7 +15,12 @@ def main():
     p.add_argument("--data-dir", default="data")
     p.add_argument("--n-empty", type=int, default=50)
     p.add_argument("--n-replay", type=int, default=30)
+    p.add_argument("--n-event", type=int, default=None,
+                   help="cap event-segment count (default: include all). Set to "
+                        "downsample event segments for prod-realistic distribution.")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--out-name", default="eval_segments.jsonl",
+                   help="output filename inside --data-dir")
     args = p.parse_args()
 
     resource_dir = Path(args.resource_dir).resolve()
@@ -38,10 +43,11 @@ def main():
     replay_only = [ev for ev in bundle.cameras if ev.mapped_scene_type == "replay"]
     subset = sample_subset(
         segs, v2_events=bundle.v2, replay_events=replay_only,
-        n_empty=args.n_empty, n_replay=args.n_replay, seed=args.seed,
+        n_empty=args.n_empty, n_replay=args.n_replay,
+        n_event=args.n_event, seed=args.seed,
     )
     print(f"Sampled {len(subset)} eval segments (event/empty/replay)")
-    with open(data_dir / "eval_segments.jsonl", "w") as f:
+    with open(data_dir / args.out_name, "w") as f:
         for s in subset:
             d = asdict(s)
             d["video_path"] = str(d["video_path"])
