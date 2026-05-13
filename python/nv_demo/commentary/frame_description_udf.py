@@ -15,6 +15,7 @@ from openai import OpenAI
 import pyflink.dataframe as pf
 from pyflink.table.udf import ScalarFunction
 
+from nv_demo.commentary.event_type_patcher import patch_event_types
 from nv_demo.timing import log_timing
 
 _SYSTEM_PROMPT = """\
@@ -220,7 +221,7 @@ def _map_parsed_to_frames(
         if i < len(parsed):
             entry = parsed[i]
             sanitized = _sanitize_structured_fields(entry)
-            result.append({
+            out = {
                 "frame_seq": frame["frame_seq"],
                 "offset_ms": frame["frame_offset_ms"],
                 "match_time": sanitized.get("match_time"),
@@ -229,7 +230,8 @@ def _map_parsed_to_frames(
                 "event_confidence": sanitized.get("event_confidence"),
                 "scene_type": sanitized.get("scene_type"),
                 "description": entry.get("description", str(entry)),
-            })
+            }
+            result.append(patch_event_types(out))
         else:
             result.append({
                 "frame_seq": frame["frame_seq"],

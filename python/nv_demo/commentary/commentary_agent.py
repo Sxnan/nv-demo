@@ -223,15 +223,18 @@ def _format_timeline(frame_descriptions: list[dict[str, Any]]) -> str:
         event_confidence = fd.get("event_confidence")
         score = fd.get("score")
 
+        tags = []
         if scene_type is not None and scene_type != "live":
-            lines.append(f"[{time_str}] [{scene_type}] {desc}")
-        elif event_type:
+            tags.append(f"[{scene_type}]")
+        if event_type:
             events_str = ", ".join(event_type)
             tag = f"[{events_str}, {event_confidence}]" if event_confidence else f"[{events_str}]"
-            score_str = f" ({score})" if score else ""
-            lines.append(f"[{time_str}] {tag}{score_str} {desc}")
-        elif score is not None or scene_type is not None:
-            score_str = f" ({score})" if score else ""
+            tags.append(tag)
+        score_str = f" ({score})" if score else ""
+        tag_str = " ".join(tags)
+        if tag_str:
+            lines.append(f"[{time_str}] {tag_str}{score_str} {desc}")
+        elif score:
             lines.append(f"[{time_str}]{score_str} {desc}")
         else:
             lines.append(f"[{time_str}] {desc}")
