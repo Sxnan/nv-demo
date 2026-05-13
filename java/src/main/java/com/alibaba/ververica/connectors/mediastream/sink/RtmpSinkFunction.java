@@ -22,35 +22,53 @@ import org.apache.flink.streaming.api.functions.sink.RichSinkFunction;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.util.Preconditions;
 
+import org.bytedeco.ffmpeg.avcodec.AVCodecParameters;
+import org.bytedeco.ffmpeg.avcodec.AVPacket;
+import org.bytedeco.ffmpeg.avformat.AVFormatContext;
+import org.bytedeco.ffmpeg.avformat.AVIOContext;
+import org.bytedeco.ffmpeg.avformat.AVStream;
+import org.bytedeco.ffmpeg.avutil.AVDictionary;
 import org.bytedeco.ffmpeg.global.avcodec;
+import org.bytedeco.ffmpeg.global.avformat;
 import org.bytedeco.ffmpeg.global.avutil;
-import org.bytedeco.javacv.FFmpegFrameGrabber;
-import org.bytedeco.javacv.FFmpegFrameRecorder;
+import org.bytedeco.javacpp.PointerPointer;
 import org.bytedeco.javacv.FFmpegLogCallback;
-import org.bytedeco.javacv.Frame;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Sink function for RTMP streaming.
+ * Sink function for RTMP streaming — packet-remux implementation.
  *
- * <p>Accepts media blobs from upstream and pushes them to an RTMP server. The input RowData should
- * contain:
+ * <p>Reads upstream mp4 blobs and forwards each AVPacket to RTMP/FLV without re-decoding or
+ * re-encoding. Uses native libavformat directly (bytedeco), NOT JavaCV's
+ * FFmpegFrameGrabber/FFmpegFrameRecorder wrappers, because those wrappers serialize on a
+ * synchronized(FFmpegFrameGrabber.class) static lock during start()/release(), which dead-locks
+ * against the HLS source (also using FFmpegFrameGrabber) when source's avformat_open_input blocks
+ * for tens of seconds on a slow HLS reload.
+ *
+ * <p>IMPORTANT: input mp4 audio MUST be FLV-compatible (e.g. AAC). FLV does NOT support pcm_s16le;
+ * if mux outputs raw PCM, avformat_write_header here will fail with ENOSYS. The mux UDF re-encodes
+ * PCM → AAC before muxing for this reason.
+ *
+ * <p>RowData schema:
  *
  * <ul>
- *   <li>Field 0 (STRING): segment_id - Unique UUID of the segment
- *   <li>Field 1 (TIMESTAMP_LTZ(3)): segment_start_ts - Start timestamp of the segment
- *   <li>Field 2 (TIMESTAMP_LTZ(3)): segment_end_ts - End timestamp of the segment
- *   <li>Field 3 (BYTES): encoded_video_bytes - Media blob (video file with audio, e.g., MP4 with
- *       H.264 + AAC)
+ *   <li>0 STRING: segment_id (UUID)
+ *   <li>1 TIMESTAMP_LTZ(3): segment_start_ts
+ *   <li>2 TIMESTAMP_LTZ(3): segment_end_ts
+ *   <li>3 BYTES: encoded mp4 (H.264 + AAC)
  * </ul>
  */
 public class RtmpSinkFunction extends RichSinkFunction<RowData> {
@@ -59,23 +77,34 @@ public class RtmpSinkFunction extends RichSinkFunction<RowData> {
     private static final Logger LOG = LoggerFactory.getLogger(RtmpSinkFunction.class);
 
     private final String url;
+    // Encoding-related params kept for ctor compat with RtmpTableSink — packet remux
+    // doesn't re-encode, so these are unused now.
+    @SuppressWarnings("unused")
     private final int videoQuality;
+
+    @SuppressWarnings("unused")
     private final String videoPreset;
+
+    @SuppressWarnings("unused")
     private final int audioQuality;
+
     private final int maxReconnectAttempts;
     private final long reconnectDelayMs;
     private final boolean ffmpegDebug;
 
-    // Global timestamp tracking (in microseconds) - single unified timeline
-    private transient long globalPts = 0;
+    // Persistent across segments (mirrors old recorder lifecycle).
+    private transient AVFormatContext outFmt;
+    private transient int outVideoIdx = -1;
+    private transient int outAudioIdx = -1;
 
-    // Recorder state
-    private transient volatile FFmpegFrameRecorder recorder;
-    private transient int currentWidth = -1;
-    private transient int currentHeight = -1;
-    private transient double currentFrameRate = 0;
-    private transient int currentSampleRate = -1;
-    private transient int currentChannels = -1;
+    // Global PTS offset per output stream (in OUTPUT time_base) — keeps consecutive segments
+    // stitched onto a single continuous timeline.
+    private transient long globalVideoPts;
+    private transient long globalAudioPts;
+
+    // Codec param fingerprint to detect when input changes between segments.
+    private transient long currentVideoFp;
+    private transient long currentAudioFp;
 
     public RtmpSinkFunction(String url) {
         this(url, 18, "medium", 2, 5, 1000, false);
@@ -104,10 +133,10 @@ public class RtmpSinkFunction extends RichSinkFunction<RowData> {
             FFmpegLogCallback.set();
             LOG.info("FFmpeg debug logging enabled");
         }
-        LOG.info("[RtmpSink] Opening RTMP sink with URL: {}", url);
+        avformat.avformat_network_init();
+        LOG.info("[RtmpSink] Opening RTMP sink with URL: {} (packet-remux mode)", url);
     }
 
-    // Field indices for the input schema
     private static final int FIELD_SEGMENT_ID = 0;
     private static final int FIELD_SEGMENT_START_TS = 1;
     private static final int FIELD_SEGMENT_END_TS = 2;
@@ -118,7 +147,6 @@ public class RtmpSinkFunction extends RichSinkFunction<RowData> {
 
     @Override
     public void invoke(RowData value, Context context) throws Exception {
-        // Extract metadata fields
         String segmentId =
                 value.isNullAt(FIELD_SEGMENT_ID)
                         ? null
@@ -141,7 +169,6 @@ public class RtmpSinkFunction extends RichSinkFunction<RowData> {
             return;
         }
 
-        // Format timestamps for logging
         String startTsStr =
                 segmentStartTs != null
                         ? TIMESTAMP_FORMATTER.format(Instant.ofEpochMilli(segmentStartTs))
@@ -158,15 +185,47 @@ public class RtmpSinkFunction extends RichSinkFunction<RowData> {
                 endTsStr,
                 mediaBlob.length);
 
+        String segTag =
+                segmentId != null && segmentId.length() >= 8
+                        ? segmentId.substring(0, 8)
+                        : String.valueOf(segmentId);
+        long sinkInMs = System.currentTimeMillis();
+        LOG.info(
+                "[timing] sink_in seg={}... started_at={}.{}",
+                segTag,
+                sinkInMs / 1000,
+                String.format("%03d", sinkInMs % 1000));
+
         File tempFile = File.createTempFile("rtmp_media_", ".mp4");
+        boolean processedOk = false;
         try {
             try (FileOutputStream fos = new FileOutputStream(tempFile)) {
                 fos.write(mediaBlob);
             }
             processClipWithRetry(tempFile, segmentId, startTsStr, endTsStr);
+            processedOk = true;
         } finally {
-            Files.deleteIfExists(tempFile.toPath());
+            if (processedOk) {
+                Files.deleteIfExists(tempFile.toPath());
+            } else {
+                Path keep = Paths.get("/tmp/last_failed_sink_seg.mp4");
+                try {
+                    Files.move(tempFile.toPath(), keep, StandardCopyOption.REPLACE_EXISTING);
+                    LOG.warn("[RtmpSink] preserved failed segment mp4 at {}", keep);
+                } catch (Exception copyErr) {
+                    LOG.warn("[RtmpSink] failed to preserve failed mp4: {}", copyErr.getMessage());
+                    Files.deleteIfExists(tempFile.toPath());
+                }
+            }
         }
+
+        long sinkOutMs = System.currentTimeMillis();
+        LOG.info(
+                "[timing] sink_out seg={}... elapsed={}s finished_at={}.{}",
+                segTag,
+                String.format("%.2f", (sinkOutMs - sinkInMs) / 1000.0),
+                sinkOutMs / 1000,
+                String.format("%03d", sinkOutMs % 1000));
     }
 
     private void processClipWithRetry(
@@ -191,7 +250,7 @@ public class RtmpSinkFunction extends RichSinkFunction<RowData> {
                 if (attempt < maxReconnectAttempts) {
                     long delay = reconnectDelayMs * (1L << (attempt - 1));
                     LOG.info("[RtmpSink] Reconnecting in {} ms...", delay);
-                    closeRecorder();
+                    closeOutput();
                     TimeUnit.MILLISECONDS.sleep(delay);
                 }
             }
@@ -208,163 +267,297 @@ public class RtmpSinkFunction extends RichSinkFunction<RowData> {
 
     private void processClip(File mediaFile, String segmentId, String startTs, String endTs)
             throws Exception {
-        FFmpegFrameGrabber grabber = null;
+        AVFormatContext inFmt = null;
+        AVPacket pkt = null;
         try {
-            grabber = new FFmpegFrameGrabber(mediaFile);
-            grabber.start();
-
-            int width = grabber.getImageWidth();
-            int height = grabber.getImageHeight();
-            double frameRate = grabber.getVideoFrameRate();
-            int sampleRate = grabber.getSampleRate();
-            int channels = grabber.getAudioChannels();
-
-            LOG.debug(
-                    "[RtmpSink] Segment {} media info: {}x{} @ {} fps, audio: {} Hz, {} ch",
-                    segmentId,
-                    width,
-                    height,
-                    frameRate,
-                    sampleRate,
-                    channels);
-
-            // Initialize or reinitialize recorder if parameters changed
-            if (needsReinitialization(width, height, frameRate, sampleRate, channels)) {
-                closeRecorder();
-                updateParameters(width, height, frameRate, sampleRate, channels);
-                initializeRecorder();
+            inFmt = new AVFormatContext(null);
+            int rc =
+                    avformat.avformat_open_input(
+                            inFmt, mediaFile.getAbsolutePath(), null, (AVDictionary) null);
+            if (rc < 0) {
+                throw new IOException(
+                        "avformat_open_input failed for " + mediaFile + ": " + ffErr(rc));
+            }
+            rc = avformat.avformat_find_stream_info(inFmt, (PointerPointer<?>) null);
+            if (rc < 0) {
+                throw new IOException("avformat_find_stream_info failed: " + ffErr(rc));
             }
 
-            // Track first PTS in this clip for timestamp adjustment
-            long firstPts = -1;
-            long lastPts = 0;
-            int videoFrames = 0;
-            int audioFrames = 0;
+            int inVideoIdx = -1;
+            int inAudioIdx = -1;
+            int nb = inFmt.nb_streams();
+            for (int i = 0; i < nb; i++) {
+                int t = inFmt.streams(i).codecpar().codec_type();
+                if (t == avutil.AVMEDIA_TYPE_VIDEO && inVideoIdx < 0) {
+                    inVideoIdx = i;
+                } else if (t == avutil.AVMEDIA_TYPE_AUDIO && inAudioIdx < 0) {
+                    inAudioIdx = i;
+                }
+            }
+            if (inVideoIdx < 0) {
+                throw new IOException("No video stream in segment mp4");
+            }
 
-            Frame frame;
-            while ((frame = grabber.grab()) != null) {
-                if (frame.image != null || frame.samples != null) {
-                    // Both video and audio frames - use unified timestamp
-                    long pts = frame.timestamp;
-                    if (firstPts < 0) {
-                        firstPts = pts;
+            AVCodecParameters inVpar = inFmt.streams(inVideoIdx).codecpar();
+            AVCodecParameters inApar =
+                    inAudioIdx >= 0 ? inFmt.streams(inAudioIdx).codecpar() : null;
+            LOG.info(
+                    "[RtmpSink] seg={} input video codec_id={} ({}) {}x{} | audio codec_id={} ({}) sr={} ch={}",
+                    segmentId,
+                    inVpar.codec_id(),
+                    avcodec.avcodec_get_name(inVpar.codec_id()).getString(),
+                    inVpar.width(),
+                    inVpar.height(),
+                    inApar != null ? inApar.codec_id() : -1,
+                    inApar != null
+                            ? avcodec.avcodec_get_name(inApar.codec_id()).getString()
+                            : "none",
+                    inApar != null ? inApar.sample_rate() : 0,
+                    inApar != null ? inApar.channels() : 0);
+            long vFp = paramsFingerprint(inVpar);
+            long aFp = inApar != null ? paramsFingerprint(inApar) : 0L;
+
+            if (outFmt == null
+                    || outFmt.isNull()
+                    || vFp != currentVideoFp
+                    || aFp != currentAudioFp) {
+                if (outFmt != null) {
+                    LOG.info(
+                            "[RtmpSink] Codec params changed, reopening RTMP output. segment={}",
+                            segmentId);
+                }
+                closeOutput();
+                openOutput(inVpar, inApar);
+                currentVideoFp = vFp;
+                currentAudioFp = aFp;
+            }
+
+            pkt = avcodec.av_packet_alloc();
+            if (pkt == null || pkt.isNull()) {
+                throw new IOException("av_packet_alloc failed");
+            }
+
+            long firstVideoPts = avutil.AV_NOPTS_VALUE;
+            long firstVideoDts = avutil.AV_NOPTS_VALUE;
+            long firstAudioPts = avutil.AV_NOPTS_VALUE;
+            long firstAudioDts = avutil.AV_NOPTS_VALUE;
+            long lastVideoDtsOut = globalVideoPts;
+            long lastAudioDtsOut = globalAudioPts;
+            int videoPkts = 0;
+            int audioPkts = 0;
+
+            while (avformat.av_read_frame(inFmt, pkt) >= 0) {
+                int sIdx = pkt.stream_index();
+                boolean isVideo = sIdx == inVideoIdx;
+                boolean isAudio = inAudioIdx >= 0 && sIdx == inAudioIdx;
+                if (!isVideo && !isAudio) {
+                    avcodec.av_packet_unref(pkt);
+                    continue;
+                }
+
+                AVStream inStream = inFmt.streams(sIdx);
+                AVStream outStream = outFmt.streams(isVideo ? outVideoIdx : outAudioIdx);
+                long globalOffset = isVideo ? globalVideoPts : globalAudioPts;
+
+                if (isVideo) {
+                    if (firstVideoPts == avutil.AV_NOPTS_VALUE
+                            && pkt.pts() != avutil.AV_NOPTS_VALUE) {
+                        firstVideoPts = pkt.pts();
                     }
-                    // Adjust timestamp relative to global timeline
-                    frame.timestamp = globalPts + (pts - firstPts);
-                    lastPts = Math.max(lastPts, frame.timestamp);
-
-                    synchronized (this) {
-                        if (recorder != null) {
-                            recorder.record(frame);
-                        }
+                    if (firstVideoDts == avutil.AV_NOPTS_VALUE
+                            && pkt.dts() != avutil.AV_NOPTS_VALUE) {
+                        firstVideoDts = pkt.dts();
                     }
+                } else {
+                    if (firstAudioPts == avutil.AV_NOPTS_VALUE
+                            && pkt.pts() != avutil.AV_NOPTS_VALUE) {
+                        firstAudioPts = pkt.pts();
+                    }
+                    if (firstAudioDts == avutil.AV_NOPTS_VALUE
+                            && pkt.dts() != avutil.AV_NOPTS_VALUE) {
+                        firstAudioDts = pkt.dts();
+                    }
+                }
+                long fPts = isVideo ? firstVideoPts : firstAudioPts;
+                long fDts = isVideo ? firstVideoDts : firstAudioDts;
 
-                    if (frame.image != null) {
-                        videoFrames++;
+                if (pkt.pts() != avutil.AV_NOPTS_VALUE && fPts != avutil.AV_NOPTS_VALUE) {
+                    pkt.pts(pkt.pts() - fPts);
+                }
+                if (pkt.dts() != avutil.AV_NOPTS_VALUE && fDts != avutil.AV_NOPTS_VALUE) {
+                    pkt.dts(pkt.dts() - fDts);
+                }
+
+                avcodec.av_packet_rescale_ts(pkt, inStream.time_base(), outStream.time_base());
+
+                if (pkt.pts() != avutil.AV_NOPTS_VALUE) {
+                    pkt.pts(pkt.pts() + globalOffset);
+                }
+                if (pkt.dts() != avutil.AV_NOPTS_VALUE) {
+                    pkt.dts(pkt.dts() + globalOffset);
+                }
+                pkt.pos(-1);
+                pkt.stream_index(isVideo ? outVideoIdx : outAudioIdx);
+
+                if (pkt.dts() != avutil.AV_NOPTS_VALUE) {
+                    if (isVideo) {
+                        lastVideoDtsOut = Math.max(lastVideoDtsOut, pkt.dts());
                     } else {
-                        audioFrames++;
+                        lastAudioDtsOut = Math.max(lastAudioDtsOut, pkt.dts());
                     }
+                }
+
+                int wrc = avformat.av_interleaved_write_frame(outFmt, pkt);
+                if (wrc < 0) {
+                    throw new IOException("av_interleaved_write_frame failed: " + ffErr(wrc));
+                }
+                avcodec.av_packet_unref(pkt);
+
+                if (isVideo) {
+                    videoPkts++;
+                } else {
+                    audioPkts++;
                 }
             }
 
-            // Update global timestamp for next clip
-            if (videoFrames > 0 || audioFrames > 0) {
-                globalPts = lastPts + 1;
+            globalVideoPts = lastVideoDtsOut + 1;
+            if (outAudioIdx >= 0) {
+                globalAudioPts = lastAudioDtsOut + 1;
             }
 
             LOG.info(
-                    "[RtmpSink] Streamed segment: id={}, time_range=[{} -> {}], video_frames={}, audio_frames={}, next_pts={}",
+                    "[RtmpSink] Streamed segment: id={}, time_range=[{} -> {}],"
+                            + " video_pkts={}, audio_pkts={}, next_video_pts={}",
                     segmentId,
                     startTs,
                     endTs,
-                    videoFrames,
-                    audioFrames,
-                    globalPts);
-
+                    videoPkts,
+                    audioPkts,
+                    globalVideoPts);
         } finally {
-            if (grabber != null) {
-                try {
-                    grabber.stop();
-                } catch (Exception e) {
-                    LOG.debug("[RtmpSink] Error closing grabber: {}", e.getMessage());
-                }
+            if (pkt != null) {
+                avcodec.av_packet_free(pkt);
+            }
+            if (inFmt != null && !inFmt.isNull()) {
+                avformat.avformat_close_input(inFmt);
             }
         }
     }
 
-    private boolean needsReinitialization(
-            int width, int height, double frameRate, int sampleRate, int channels) {
-        return recorder == null
-                || width != currentWidth
-                || height != currentHeight
-                || Math.abs(frameRate - currentFrameRate) > 0.1
-                || sampleRate != currentSampleRate
-                || channels != currentChannels;
-    }
+    private void openOutput(AVCodecParameters inVpar, AVCodecParameters inApar) throws IOException {
+        outFmt = new AVFormatContext(null);
+        int rc = avformat.avformat_alloc_output_context2(outFmt, null, "flv", url);
+        if (rc < 0 || outFmt.isNull()) {
+            outFmt = null;
+            throw new IOException("avformat_alloc_output_context2 failed: " + ffErr(rc));
+        }
 
-    private void updateParameters(
-            int width, int height, double frameRate, int sampleRate, int channels) {
-        currentWidth = width;
-        currentHeight = height;
-        currentFrameRate = frameRate;
-        currentSampleRate = sampleRate;
-        currentChannels = channels;
-    }
+        AVStream outV = avformat.avformat_new_stream(outFmt, null);
+        if (outV == null || outV.isNull()) {
+            throw new IOException("avformat_new_stream (video) failed");
+        }
+        rc = avcodec.avcodec_parameters_copy(outV.codecpar(), inVpar);
+        if (rc < 0) {
+            throw new IOException("avcodec_parameters_copy (video) failed: " + ffErr(rc));
+        }
+        outV.codecpar().codec_tag(0);
+        outVideoIdx = outV.index();
 
-    private void initializeRecorder() throws Exception {
+        if (inApar != null) {
+            AVStream outA = avformat.avformat_new_stream(outFmt, null);
+            if (outA == null || outA.isNull()) {
+                throw new IOException("avformat_new_stream (audio) failed");
+            }
+            rc = avcodec.avcodec_parameters_copy(outA.codecpar(), inApar);
+            if (rc < 0) {
+                throw new IOException("avcodec_parameters_copy (audio) failed: " + ffErr(rc));
+            }
+            outA.codecpar().codec_tag(0);
+            outAudioIdx = outA.index();
+        } else {
+            outAudioIdx = -1;
+        }
+        globalVideoPts = 0;
+        globalAudioPts = 0;
+
+        if ((outFmt.oformat().flags() & avformat.AVFMT_NOFILE) == 0) {
+            AVIOContext pb = new AVIOContext(null);
+            rc = avformat.avio_open(pb, url, avformat.AVIO_FLAG_WRITE);
+            if (rc < 0) {
+                throw new IOException("avio_open(" + url + ") failed: " + ffErr(rc));
+            }
+            outFmt.pb(pb);
+        }
+
+        AVDictionary opts = new AVDictionary(null);
+        avutil.av_dict_set(opts, "flvflags", "no_duration_filesize", 0);
+        rc = avformat.avformat_write_header(outFmt, opts);
+        avutil.av_dict_free(opts);
+        if (rc < 0) {
+            throw new IOException("avformat_write_header failed: " + ffErr(rc));
+        }
+
         LOG.info(
-                "[RtmpSink] Initializing recorder: {}x{} @ {} fps, audio: {} Hz, {} ch",
-                currentWidth,
-                currentHeight,
-                currentFrameRate,
-                currentSampleRate,
-                currentChannels);
-
-        recorder = new FFmpegFrameRecorder(url, currentWidth, currentHeight, currentChannels);
-        recorder.setFormat("flv");
-        recorder.setVideoCodec(avcodec.AV_CODEC_ID_H264);
-        recorder.setPixelFormat(avutil.AV_PIX_FMT_YUV420P);
-        recorder.setFrameRate(currentFrameRate);
-
-        // CRF quality-based encoding
-        recorder.setVideoQuality(videoQuality);
-        recorder.setVideoBitrate(0);
-        recorder.setVideoOption("preset", videoPreset);
-        recorder.setVideoOption("tune", "zerolatency");
-
-        // Audio settings
-        recorder.setAudioCodec(avcodec.AV_CODEC_ID_AAC);
-        recorder.setSampleRate(currentSampleRate);
-        recorder.setAudioQuality(audioQuality);
-
-        // RTMP options
-        recorder.setOption("flvflags", "no_duration_filesize");
-        recorder.setOption("flush_packets", "1");
-
-        recorder.start();
-        LOG.info("[RtmpSink] Recorder started: {}", url);
+                "[RtmpSink] Native RTMP output opened: {} (v_idx={}, a_idx={})",
+                url,
+                outVideoIdx,
+                outAudioIdx);
     }
 
-    private void closeRecorder() {
-        if (recorder != null) {
-            synchronized (this) {
-                if (recorder != null) {
-                    try {
-                        recorder.stop();
-                        recorder.close();
-                    } catch (Exception e) {
-                        LOG.debug("[RtmpSink] Error closing recorder: {}", e.getMessage());
-                    }
-                    recorder = null;
-                }
-            }
+    private void closeOutput() {
+        if (outFmt == null || outFmt.isNull()) {
+            outFmt = null;
+            outVideoIdx = -1;
+            outAudioIdx = -1;
+            return;
         }
+        try {
+            avformat.av_write_trailer(outFmt);
+        } catch (Throwable t) {
+            LOG.debug("[RtmpSink] av_write_trailer error (ignored): {}", t.getMessage());
+        }
+        try {
+            if ((outFmt.oformat().flags() & avformat.AVFMT_NOFILE) == 0
+                    && outFmt.pb() != null
+                    && !outFmt.pb().isNull()) {
+                avformat.avio_closep(outFmt.pb());
+            }
+        } catch (Throwable t) {
+            LOG.debug("[RtmpSink] avio_closep error (ignored): {}", t.getMessage());
+        }
+        try {
+            avformat.avformat_free_context(outFmt);
+        } catch (Throwable t) {
+            LOG.debug("[RtmpSink] avformat_free_context error (ignored): {}", t.getMessage());
+        }
+        outFmt = null;
+        outVideoIdx = -1;
+        outAudioIdx = -1;
+    }
+
+    private static long paramsFingerprint(AVCodecParameters par) {
+        long h = par.codec_id();
+        h = h * 31 + par.width();
+        h = h * 31 + par.height();
+        h = h * 31 + par.sample_rate();
+        h = h * 31 + par.format();
+        return h;
+    }
+
+    private static String ffErr(int rc) {
+        byte[] buf = new byte[256];
+        avutil.av_strerror(rc, buf, buf.length);
+        int len = 0;
+        while (len < buf.length && buf[len] != 0) {
+            len++;
+        }
+        return rc + " (" + new String(buf, 0, len) + ")";
     }
 
     @Override
     public void close() throws Exception {
         LOG.info("[RtmpSink] Closing RTMP sink");
-        closeRecorder();
+        closeOutput();
         LOG.info("[RtmpSink] RTMP sink closed");
     }
 }
