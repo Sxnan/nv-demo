@@ -30,7 +30,7 @@ def extract_half_frames_cached(
         frames.append({
             "frame_seq": idx,
             "frame_offset_ms": int(round(getattr(fr, "timestamp_ms", 0.0))),
-            "frame_bytes": getattr(fr, "bytes", b""),
+            "frame_bytes": fr.jpeg_bytes,
             "mime_type": "image/jpeg",
         })
 
@@ -47,6 +47,6 @@ def frames_in_segment_window(
     for f in frames:
         ts = f["frame_offset_ms"]
         if start_ms <= ts < end_ms:
-            out.append({**f, "frame_seq": next_seq})
+            out.append({**f, "frame_seq": next_seq, "frame_offset_ms": ts - start_ms})
             next_seq += 1
     return out

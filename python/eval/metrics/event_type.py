@@ -32,12 +32,10 @@ class EventTypeMetrics:
     per_class: dict[str, ClassMetrics] = field(default_factory=dict)
     micro_avg: ClassMetrics = field(default_factory=ClassMetrics)
     hallucination_rate_on_empty: float = 0.0
-    confusion: dict[tuple[str | None, str | None], int] = field(default_factory=dict)
 
 
 def score_event_types(samples: list[dict]) -> EventTypeMetrics:
     per_class: dict[str, ClassMetrics] = {cls: ClassMetrics() for cls in CURRENT_EVENT_TYPES}
-    confusion: dict[tuple[str | None, str | None], int] = {}
     empty_total = 0
     empty_hallucinated = 0
 
@@ -53,10 +51,8 @@ def score_event_types(samples: list[dict]) -> EventTypeMetrics:
                 per_class[cls].tp += 1
             elif cls in gt:
                 per_class[cls].fn += 1
-                confusion[(cls, None)] = confusion.get((cls, None), 0) + 1
             elif cls in pred:
                 per_class[cls].fp += 1
-                confusion[(None, cls)] = confusion.get((None, cls), 0) + 1
 
     micro = ClassMetrics()
     for m in per_class.values():
@@ -68,5 +64,4 @@ def score_event_types(samples: list[dict]) -> EventTypeMetrics:
         per_class=per_class,
         micro_avg=micro,
         hallucination_rate_on_empty=(empty_hallucinated / empty_total) if empty_total else 0.0,
-        confusion=confusion,
     )
