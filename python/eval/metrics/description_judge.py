@@ -45,6 +45,7 @@ def judge_description(
             {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
         ],
         temperature=0,
+        extra_body={"enable_thinking": False},
     )
     text = resp.choices[0].message.content.strip()
     if text.startswith("```"):
@@ -70,15 +71,17 @@ def _aggregate(judgments: list[dict]) -> DescriptionMetrics:
     fact = [j["factual_accuracy"] for j in judgments]
     spec = [j["entity_specificity"] for j in judgments]
     halu = [1 if j["hallucination"] else 0 for j in judgments]
-    align = [j["reference_alignment"] for j in judgments if j.get("reference_alignment") is not None]
     fm = Counter()
     for j in judgments:
-        fm.update(j.get("failure_modes", []))
+        # wrong_team is unreliable: caption.json reference timestamps lag v2 by 5-40s,
+        # so the judge often compares model description against a different event.
+        modes = [m for m in j.get("failure_modes", []) if m != "wrong_team"]
+        fm.update(modes)
     return DescriptionMetrics(
         avg_factual_accuracy=_mean(fact),
         avg_entity_specificity=_mean(spec),
         hallucination_rate=_mean(halu),
-        avg_reference_alignment=_mean(align),
+        avg_reference_alignment=0.0,  # disabled: reference timing is unreliable
         failure_mode_counts=dict(fm),
     )
 

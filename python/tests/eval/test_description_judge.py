@@ -37,7 +37,9 @@ def test_aggregate_judge_results_averages_and_counts():
     assert m.avg_factual_accuracy == 4.0
     assert m.avg_entity_specificity == 3.5
     assert m.hallucination_rate == 0.5
-    assert m.avg_reference_alignment == 5.0  # only the one with non-None counted
-    assert m.failure_mode_counts["wrong_team"] == 1
+    # reference_alignment disabled (caption.json reference timing unreliable, see judge code)
+    assert m.avg_reference_alignment == 0.0
+    # wrong_team is filtered out for the same reason (judge compares against mistimed reference)
+    assert "wrong_team" not in m.failure_mode_counts
     assert m.failure_mode_counts["generic_filler"] == 1
     assert m.per_event_type["goal"].avg_factual_accuracy == 4.0

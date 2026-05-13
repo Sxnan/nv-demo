@@ -54,8 +54,11 @@ def main():
         frames = frames_in_segment_window(frames_all, start_ms=pos_ms, end_ms=pos_ms + 1000)[:1]
         if not frames:
             continue
-        result = describe_frames_batch(client, args.model, frames, {"temperature": 0},
-                                       system_prompt=_CALIB_PROMPT, parallelism=1)
+        result = describe_frames_batch(
+            client, args.model, frames,
+            {"temperature": 0, "extra_body": {"enable_thinking": False}},
+            system_prompt=_CALIB_PROMPT, parallelism=1,
+        )
         pred_str = result[0].get("description") if result else None
         pred_sec = _parse_mmss(pred_str or "")
         raws.append({"half": half, "position_ms": pos_ms, "pred_str": pred_str})

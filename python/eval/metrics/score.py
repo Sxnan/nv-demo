@@ -3,13 +3,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-_SCORE_RE = re.compile(r"^\s*(\d+)\s*[-:：]\s*(\d+)\s*$")
+_SCORE_RE = re.compile(r"(\d+)\s*[-:：]\s*(\d+)")
 
 
 def _normalize(s: str | None) -> str | None:
     if not s:
         return None
-    m = _SCORE_RE.match(s)
+    m = _SCORE_RE.search(s)
     if not m:
         return None
     return f"{int(m.group(1))}-{int(m.group(2))}"

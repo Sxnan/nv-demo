@@ -58,6 +58,8 @@ def main():
     p.add_argument("--limit", type=int, default=None, help="limit segments (debug)")
     p.add_argument("--skip-judge", action="store_true", help="skip description LLM-as-judge")
     p.add_argument("--prompt-file", default=None, help="override SYSTEM_PROMPT with file contents")
+    p.add_argument("--no-replay-gate", action="store_true",
+                   help="disable post-hoc gate that nullifies event_type when scene_type != live")
     args = p.parse_args()
 
     resource = Path(args.resource_dir).resolve()
@@ -112,6 +114,11 @@ def main():
 
         result = evaluate_segment(seg, frames, client=client, config=cfg, cache=cache)
 
+        if not args.no_replay_gate:
+            for r in result:
+                if r.get("scene_type") in ("replay", "celebration", "stats_overlay"):
+                    r["event_type"] = None
+
         gt_events = events_in_segment(seg, bundle.v2)
         pred_events: set[str] = set()
         for r in result:
@@ -164,8 +171,17 @@ def main():
             frames = frames_in_segment_window(half_frames[seg.half],
                                               start_ms=seg.start_ms, end_ms=seg.end_ms)
             descs = evaluate_segment(seg, frames, client=client, config=cfg, cache=cache)
-            judge_key = judge_cache.key(model=args.judge_model, system_prompt=JUDGE_SYSTEM_PROMPT,
-                                         frames=frames, additional_kwargs={"event_id": seg.segment_id})
+            import hashlib as _h
+            vlm_prompt_hash = _h.sha256(cfg.system_prompt.encode()).hexdigest()[:12]
+            judge_key = judge_cache.key(
+                model=args.judge_model, system_prompt=JUDGE_SYSTEM_PROMPT,
+                frames=frames,
+                additional_kwargs={
+                    "event_id": seg.segment_id,
+                    "thinking": "off",
+                    "vlm_prompt": vlm_prompt_hash,
+                },
+            )
             cached = judge_cache.get(judge_key)
             if cached:
                 judgment = cached[0]
