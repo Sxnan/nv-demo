@@ -1,0 +1,15 @@
+[project]
+name = "nv-demo-eval"
+version = "0.1.0"
+description = "Offline eval harness for frame_description_udf using SoccerNet-v2 labels."
+requires-python = ">=3.10"
+dependencies = [
+    "openai>=1.0",
+    "numpy>=1.26",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.0"]
+
+[tool.pytest.ini_options]
+pythonpath = ["..", "."]

@@ -23,7 +23,17 @@ def _ensure_pyflink_dataframe_stub() -> None:
 
     pf = types.ModuleType("pyflink.dataframe")
     pf.udf = lambda **kw: (lambda f: f)
-    pf.DataType = type("DataType", (), {"binary": staticmethod(lambda: None)})
+    pf.DataType = type(
+        "DataType",
+        (),
+        {
+            "binary": staticmethod(lambda: None),
+            "string": staticmethod(lambda: None),
+        },
+    )
+    pf.DataFrame = type("DataFrame", (), {})
+    pf.col = lambda name: name
+    pf.from_table = lambda *a, **kw: None
     sys.modules.setdefault("pyflink", types.ModuleType("pyflink"))
     sys.modules["pyflink.dataframe"] = pf
 

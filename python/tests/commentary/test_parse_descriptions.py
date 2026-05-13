@@ -1,5 +1,5 @@
 import json
-from nv_demo.commentary.frame_description_agent import _parse_descriptions
+from nv_demo.commentary.frame_description_udf import _parse_descriptions
 
 _SAMPLE_FRAMES = [
     {"frame_seq": 0, "frame_offset_ms": 0, "frame_bytes": "", "mime_type": "image/jpeg"},

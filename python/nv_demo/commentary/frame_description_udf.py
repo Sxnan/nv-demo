@@ -45,11 +45,13 @@ _SYSTEM_PROMPT = """\
 - 把慢动作回放当作新事件处理
 - 输出 JSON 以外的任何解释性文字"""
 
+SYSTEM_PROMPT = _SYSTEM_PROMPT
+
 
 # ── Message building ──────────────────────────────────────────────────────────
 
-def _build_batch_messages(frames: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Build openai-SDK-compatible messages for a batch of frames."""
+def _build_user_message(frames: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build the user-role message containing the frame text+image content."""
     vision_content: list[dict[str, Any]] = []
     vision_content.append({"type": "text", "text": f"以下是 {len(frames)} 帧按时间顺序排列的视频截图，请逐帧描述：\n"})
 
@@ -65,10 +67,17 @@ def _build_batch_messages(frames: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "image_url": {"url": f"data:{mime};base64,{b64}", "detail": "auto"},
         })
 
+    return {"role": "user", "content": vision_content}
+
+
+def _build_batch_messages(frames: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build openai-SDK-compatible messages for a batch of frames."""
     return [
         {"role": "system", "content": _SYSTEM_PROMPT},
-        {"role": "user", "content": vision_content},
+        _build_user_message(frames),
     ]
+
+build_batch_messages = _build_batch_messages
 
 
 # ── Response parsing ──────────────────────────────────────────────────────────
@@ -177,8 +186,50 @@ def _parse_descriptions(
         for i, frame in enumerate(frames)
     ]
 
+parse_descriptions = _parse_descriptions
+
 
 # ── UDF ───────────────────────────────────────────────────────────────────────
+
+def describe_frames_batch(
+    client,
+    model: str,
+    frames: list[dict[str, Any]],
+    additional_kwargs: dict,
+    *,
+    system_prompt: str = SYSTEM_PROMPT,
+    parallelism: int = 2,
+) -> list[dict[str, Any]]:
+    if not frames:
+        return []
+
+    n = len(frames)
+    chunk_size = math.ceil(n / parallelism)
+    sub_batches = []
+    for i in range(parallelism):
+        start = i * chunk_size
+        end = min(start + chunk_size, n)
+        if start >= n:
+            break
+        sub_batches.append(frames[start:end])
+
+    sub_batch_messages = [
+        [{"role": "system", "content": system_prompt}, _build_user_message(b)]
+        for b in sub_batches
+    ]
+
+    def call_vlm(messages):
+        resp = client.chat.completions.create(model=model, messages=messages, **additional_kwargs)
+        return resp.choices[0].message.content
+
+    with ThreadPoolExecutor(max_workers=len(sub_batch_messages)) as executor:
+        response_texts = list(executor.map(call_vlm, sub_batch_messages))
+
+    out: list[dict[str, Any]] = []
+    for i, response_text in enumerate(response_texts):
+        out.extend(_parse_descriptions(response_text, sub_batches[i]))
+    return out
+
 
 @dataclass
 class FrameDescriptionConfig:
@@ -208,47 +259,17 @@ class _FrameDescriptionUDF(ScalarFunction):
         frames = json.loads(frames_json) if isinstance(frames_json, str) else frames_json
         if not frames:
             return "[]"
-
-        parallelism = self._config.parallelism
-        model = self._config.model
-        additional_kwargs = self._config.additional_kwargs
-
-        # Split frames into sub-batches
-        n = len(frames)
-        chunk_size = math.ceil(n / parallelism)
-        sub_batches = []
-        for i in range(parallelism):
-            start = i * chunk_size
-            end = min(start + chunk_size, n)
-            if start >= n:
-                break
-            sub_batches.append(frames[start:end])
-
-        # Build messages for each sub-batch
-        sub_batch_messages = [_build_batch_messages(batch) for batch in sub_batches]
-
-        # Parallel VLM calls
         t0 = time.perf_counter()
-
-        def call_vlm(messages):
-            resp = self._client.chat.completions.create(
-                model=model, messages=messages, **additional_kwargs
-            )
-            return resp.choices[0].message.content
-
-        with ThreadPoolExecutor(max_workers=len(sub_batch_messages)) as executor:
-            response_texts = list(executor.map(call_vlm, sub_batch_messages))
-
+        descriptions = describe_frames_batch(
+            self._client,
+            self._config.model,
+            frames,
+            self._config.additional_kwargs,
+            parallelism=self._config.parallelism,
+        )
         elapsed = time.perf_counter() - t0
         log_timing(segment_id, "frame_description", elapsed, self._config.timing_log_path or "")
-
-        # Parse and merge results
-        all_frame_descriptions = []
-        for i, response_text in enumerate(response_texts):
-            batch_fds = _parse_descriptions(response_text, sub_batches[i])
-            all_frame_descriptions.extend(batch_fds)
-
-        return json.dumps(all_frame_descriptions, ensure_ascii=False)
+        return json.dumps(descriptions, ensure_ascii=False)
 
 def create_frame_description_udf(config: FrameDescriptionConfig):
     """Create a UDF that generates frame descriptions via parallel VLM calls."""

@@ -70,3 +70,8 @@ python/models/
 
 # coding tool configurations
 .qwen/
+
+# eval harness artifacts
+python/eval/data/
+python/eval/output/
+python/eval/.cache/
