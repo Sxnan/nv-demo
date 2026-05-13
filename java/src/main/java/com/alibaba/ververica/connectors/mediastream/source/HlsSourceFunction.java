@@ -52,6 +52,8 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
     private final Duration clipDuration;
     private final long grabNullToleranceMs;
     private final boolean autoRecover;
+    private final int m3u8HoldCounters;
+    private final long readTimeoutMicros;
     private final int videoQuality;
     private final String videoPreset;
     private final int audioQuality;
@@ -69,6 +71,8 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
             Duration clipDuration,
             Duration grabNullTolerance,
             boolean autoRecover,
+            int m3u8HoldCounters,
+            Duration readTimeout,
             int videoQuality,
             String videoPreset,
             int audioQuality,
@@ -78,6 +82,8 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
         this.clipDuration = clipDuration;
         this.grabNullToleranceMs = Math.max(0, grabNullTolerance.toMillis());
         this.autoRecover = autoRecover;
+        this.m3u8HoldCounters = m3u8HoldCounters;
+        this.readTimeoutMicros = TimeUnit.MILLISECONDS.toMicros(readTimeout.toMillis());
         this.videoQuality = videoQuality;
         this.videoPreset = videoPreset;
         this.audioQuality = audioQuality;
@@ -253,15 +259,18 @@ public class HlsSourceFunction extends RichSourceFunction<RowData> {
     private FFmpegFrameGrabber createGrabber() {
         FFmpegFrameGrabber grabber = new FFmpegFrameGrabber(url);
         grabber.setOption("allowed_extensions", "ALL");
-        grabber.setOption("m3u8_hold_counters", "100000");
+        // Both values are DDL-tunable via source.m3u8-hold-counters / source.read-timeout
+        // (see MediaStreamTableFactory). Defaults preserve the historical hardcoded
+        // values (100000 / 180s) so existing deployments behave identically.
+        grabber.setOption("m3u8_hold_counters", String.valueOf(m3u8HoldCounters));
         grabber.setOption("http_persistent", "1");
         grabber.setOption("reconnect", "1");
         grabber.setOption("reconnect_streamed", "1");
         grabber.setOption("reconnect_on_network_error", "1");
         grabber.setOption("reconnect_on_http_error", "4xx,5xx");
         grabber.setOption("reconnect_delay_max", "120");
-        grabber.setOption("timeout", String.valueOf(TimeUnit.SECONDS.toMicros(180)));
-        grabber.setOption("rw_timeout", String.valueOf(TimeUnit.SECONDS.toMicros(180)));
+        grabber.setOption("timeout", String.valueOf(readTimeoutMicros));
+        grabber.setOption("rw_timeout", String.valueOf(readTimeoutMicros));
         return grabber;
     }
 

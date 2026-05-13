@@ -32,6 +32,8 @@ public class HlsTableSource implements ScanTableSource {
     private final Duration clipDuration;
     private final Duration grabNullTolerance;
     private final boolean autoRecover;
+    private final int m3u8HoldCounters;
+    private final Duration readTimeout;
     private final int videoQuality;
     private final String videoPreset;
     private final int audioQuality;
@@ -43,6 +45,8 @@ public class HlsTableSource implements ScanTableSource {
             Duration clipDuration,
             Duration grabNullTolerance,
             boolean autoRecover,
+            int m3u8HoldCounters,
+            Duration readTimeout,
             int videoQuality,
             String videoPreset,
             int audioQuality,
@@ -52,6 +56,8 @@ public class HlsTableSource implements ScanTableSource {
         this.clipDuration = clipDuration;
         this.grabNullTolerance = grabNullTolerance;
         this.autoRecover = autoRecover;
+        this.m3u8HoldCounters = m3u8HoldCounters;
+        this.readTimeout = readTimeout;
         this.videoQuality = videoQuality;
         this.videoPreset = videoPreset;
         this.audioQuality = audioQuality;
@@ -72,6 +78,8 @@ public class HlsTableSource implements ScanTableSource {
                         clipDuration,
                         grabNullTolerance,
                         autoRecover,
+                        m3u8HoldCounters,
+                        readTimeout,
                         videoQuality,
                         videoPreset,
                         audioQuality,
@@ -87,6 +95,8 @@ public class HlsTableSource implements ScanTableSource {
                 clipDuration,
                 grabNullTolerance,
                 autoRecover,
+                m3u8HoldCounters,
+                readTimeout,
                 videoQuality,
                 videoPreset,
                 audioQuality,

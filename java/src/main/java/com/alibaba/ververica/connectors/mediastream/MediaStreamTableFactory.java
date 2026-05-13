@@ -73,6 +73,29 @@ public class MediaStreamTableFactory implements DynamicTableSourceFactory, Dynam
                                     + "the source. When false, failures propagate so Flink failover "
                                     + "restarts the job.");
 
+    public static final ConfigOption<Integer> SOURCE_M3U8_HOLD_COUNTERS =
+            key("source.m3u8-hold-counters")
+                    .intType()
+                    .defaultValue(100000)
+                    .withDescription(
+                            "Advanced. Forwarded to FFmpeg HLS demuxer as `m3u8_hold_counters`: "
+                                    + "max consecutive playlist reloads with no new segments before "
+                                    + "the demuxer returns EOF. Higher = more patient (good for choppy "
+                                    + "upstream); lower = fail-fast so autoRecover can rebuild the "
+                                    + "grabber sooner. Default preserves the historical 100000 (essentially "
+                                    + "never give up); typical sane range is 10-1000.");
+
+    public static final ConfigOption<Duration> SOURCE_READ_TIMEOUT =
+            key("source.read-timeout")
+                    .durationType()
+                    .defaultValue(Duration.ofSeconds(180))
+                    .withDescription(
+                            "Advanced. Forwarded to FFmpeg as the I/O `timeout` / `rw_timeout` for "
+                                    + "the HLS reader: max time a single HTTP socket read may block "
+                                    + "before failing. Default preserves the historical 180s. Lower "
+                                    + "values (e.g. 30-60s) shorten recovery on truly stuck reads but "
+                                    + "may spuriously fail slow-but-OK responses.");
+
     // Encoding options (shared by source and sink)
     public static final ConfigOption<Integer> VIDEO_QUALITY =
             key("video.quality")
@@ -146,6 +169,8 @@ public class MediaStreamTableFactory implements DynamicTableSourceFactory, Dynam
         options.add(CLIP_DURATION);
         options.add(SOURCE_GRAB_NULL_TOLERANCE);
         options.add(SOURCE_AUTO_RECOVER);
+        options.add(SOURCE_M3U8_HOLD_COUNTERS);
+        options.add(SOURCE_READ_TIMEOUT);
         options.add(VIDEO_QUALITY);
         options.add(VIDEO_PRESET);
         options.add(AUDIO_QUALITY);
@@ -167,6 +192,8 @@ public class MediaStreamTableFactory implements DynamicTableSourceFactory, Dynam
         Duration clipDuration = configuration.get(CLIP_DURATION);
         Duration grabNullTolerance = configuration.get(SOURCE_GRAB_NULL_TOLERANCE);
         boolean autoRecover = configuration.get(SOURCE_AUTO_RECOVER);
+        int m3u8HoldCounters = configuration.get(SOURCE_M3U8_HOLD_COUNTERS);
+        Duration readTimeout = configuration.get(SOURCE_READ_TIMEOUT);
         int videoQuality = configuration.get(VIDEO_QUALITY);
         String videoPreset = configuration.get(VIDEO_PRESET).getValue();
         int audioQuality = configuration.get(AUDIO_QUALITY);
@@ -180,6 +207,8 @@ public class MediaStreamTableFactory implements DynamicTableSourceFactory, Dynam
                 clipDuration,
                 grabNullTolerance,
                 autoRecover,
+                m3u8HoldCounters,
+                readTimeout,
                 videoQuality,
                 videoPreset,
                 audioQuality,
