@@ -391,7 +391,11 @@ def mux_video_audio_with_subtitle(
             container_options={"avoid_negative_ts": "make_zero"},
         ))
 
-        use_burn_in = config.burn_in_subtitle and cues
+        # burn_in_subtitle=True 时所有段都走重编码路径，即便 cues 为空也要重编 —
+        # 否则正常段 (re-encoded libopenh264) 和短路段 (原始 h264 copy) 的 SPS/PPS
+        # 不一致，FLV/RTMP sink 无法 mid-stream 切换 codec params，短路段画面丢失。
+        # burn_in_video_stream 已正确处理 cues=空 (line ~289 normalize)。
+        use_burn_in = config.burn_in_subtitle
         in_a_stream = audio_in.streams.audio[0]
 
         if use_burn_in:
