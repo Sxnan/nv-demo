@@ -270,6 +270,38 @@ def _preprocess_audio(audio_bytes: bytes, video_duration_sec: float,
     return audio_bytes
 
 
+def _wav_to_aac_mp4(wav_bytes: bytes) -> bytes:
+    """Re-encode PCM WAV → AAC inside an mp4 container.
+
+    Why: FLV/RTMP doesn't support pcm_s16le. Downstream RtmpSinkFunction now
+    does pure packet remux (no decode/encode in sink), so audio MUST already be
+    in an FLV-compatible codec by the time it leaves mux. AAC is the obvious
+    choice (FLV-native; cheap to encode for mono speech).
+    """
+    with av.open(io.BytesIO(wav_bytes), mode="r") as wav_in:
+        in_a = wav_in.streams.audio[0]
+        sample_rate = in_a.codec_context.sample_rate
+        # Map channel count → libavcodec layout name. The input layout.name
+        # from PyAV's WAV demuxer comes back as "1 channels" / "2 channels",
+        # which the AAC encoder won't accept as a layout string directly.
+        channels = in_a.codec_context.layout.nb_channels
+        layout = "mono" if channels == 1 else "stereo"
+        out_buf = io.BytesIO()
+        with av.open(out_buf, mode="w", format="mp4") as aac_out:
+            out_a = aac_out.add_stream("aac", rate=sample_rate)
+            out_a.bit_rate = 96_000
+            out_a.layout = layout
+            # AAC requires planar float input; PyAV resamples s16 → fltp for us.
+            out_a.format = "fltp"
+            for frame in wav_in.decode(in_a):
+                for pkt in out_a.encode(frame):
+                    aac_out.mux(pkt)
+            # Flush encoder (drain trailing buffered packets).
+            for pkt in out_a.encode(None):
+                aac_out.mux(pkt)
+        return out_buf.getvalue()
+
+
 def _parse_cues_json(cues_json: Optional[str]) -> Optional[List[Tuple[int, int, str]]]:
     """Decode the cues_json string emitted by tts_udf.synthesize_cues_udf.
 
@@ -343,6 +375,9 @@ def mux_video_audio_with_subtitle(
 
         # 音频预处理：carryover 拼接 + 截断 + 填充静音
         audio_bytes = _preprocess_audio(audio_bytes, video_duration_sec, config)
+        # WAV (pcm_s16le) → AAC mp4 so downstream FLV/RTMP can accept the
+        # packets via the packet-remux sink (FLV doesn't support pcm_s16le).
+        audio_bytes = _wav_to_aac_mp4(audio_bytes)
 
         audio_in = stack.enter_context(av.open(io.BytesIO(audio_bytes), mode="r"))
 
