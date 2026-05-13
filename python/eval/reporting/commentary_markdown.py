@@ -3,6 +3,9 @@ from __future__ import annotations
 from datetime import datetime
 
 from eval.commentary.judge import CommentaryJudgeMetrics
+from eval.commentary.programmatic_metrics import (
+    SilenceMetrics, ReplayPastTenseMetrics,
+)
 
 
 def render_commentary_report(
@@ -15,6 +18,8 @@ def render_commentary_report(
     n_events: int,
     cache_hit_rate: float,
     metrics: CommentaryJudgeMetrics,
+    silence_metrics: SilenceMetrics | None = None,
+    replay_metrics: ReplayPastTenseMetrics | None = None,
 ) -> str:
     lines: list[str] = []
     lines.append(f"# Commentary Eval Report: {run_name}")
@@ -51,6 +56,26 @@ def render_commentary_report(
         lines.append(f"| {pe} | {sub.avg_factual_accuracy:.2f} | "
                      f"{sub.avg_event_coverage:.2f} | {sub.hallucination_rate:.1%} |")
     lines.append("")
+    if silence_metrics is not None or replay_metrics is not None:
+        lines.append("## Programmatic checks (judge-independent)")
+        lines.append("")
+        if silence_metrics is not None:
+            lines.append("### Empty-segment silence (M1)")
+            lines.append("| metric | value |")
+            lines.append("|---|---|")
+            lines.append(f"| silence_rate | {silence_metrics.silence_rate:.1%} |")
+            lines.append(f"| n empty segments | {silence_metrics.n_target} |")
+            lines.append(f"| n silent (≤12 chars or empty) | {silence_metrics.n_silent} |")
+            lines.append(f"| avg commentary length on empty segs | {silence_metrics.avg_len_target:.1f} |")
+            lines.append("")
+        if replay_metrics is not None:
+            lines.append("### Replay past-tense handling (M2)")
+            lines.append("| metric | value |")
+            lines.append("|---|---|")
+            lines.append(f"| past_tense_rate | {replay_metrics.past_tense_rate:.1%} |")
+            lines.append(f"| n non-live-dominant segments | {replay_metrics.n_target} |")
+            lines.append(f"| n using past tense | {replay_metrics.n_past} |")
+            lines.append("")
     lines.append("---")
     self_bias_note = (
         " (same as commentary model — self-bias possible on subjective dimensions)"

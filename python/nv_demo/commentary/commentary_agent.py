@@ -242,6 +242,18 @@ def _format_timeline(frame_descriptions: list[dict[str, Any]]) -> str:
 format_timeline = _format_timeline
 
 
+def _is_low_signal(frame_descriptions: list[dict[str, Any]]) -> bool:
+    """True when no frame in this segment has an event_type set.
+
+    Used to short-circuit LLM calls for empty/dull segments where the
+    model would otherwise be forced to fabricate filler content.
+    """
+    return not any(fd.get("event_type") for fd in frame_descriptions)
+
+
+is_low_signal = _is_low_signal
+
+
 class CommentaryAgent(Agent):
     """Generates Chinese sports commentary from frame descriptions.
 
@@ -263,14 +275,20 @@ class CommentaryAgent(Agent):
                 additional_kwargs=config.model_additional_kwargs,
             ),
         )
-        self.add_action("generate", [InputEvent], CommentaryAgent._generate_action)
-        self.add_action(
-            "collect", [ChatResponseEvent],
-            CommentaryAgent._collect_action,
+        # Same config on both actions so _generate_action can also call
+        # _emit_commentary_output (low-signal short-circuit path).
+        action_config = dict(
             timing_log_path=config.timing_log_path,
             max_description_history=str(config.max_description_history),
             prev_segments_size=str(config.prev_segments_size),
             prev_segment_top_k=str(config.prev_segment_top_k),
+        )
+        self.add_action("generate", [InputEvent], CommentaryAgent._generate_action,
+                         **action_config)
+        self.add_action(
+            "collect", [ChatResponseEvent],
+            CommentaryAgent._collect_action,
+            **action_config,
         )
 
     def _generate_action(event: InputEvent, ctx: RunnerContext) -> None:
@@ -285,6 +303,14 @@ class CommentaryAgent(Agent):
             frame_descriptions = json.loads(frame_descriptions)
         # Stash for _collect_action so it can append to prev_frame_descs.
         ctx.short_term_memory.set("current_frame_descs", frame_descriptions)
+
+        # Short-circuit low-signal segments (no events) when there is no
+        # pending user question to answer. Skips the LLM call entirely and
+        # emits empty commentary — eliminates fabricated filler.
+        pending_questions = list(_row_get_optional(segment, "pending_questions", []) or [])
+        if _is_low_signal(frame_descriptions) and not pending_questions:
+            _emit_commentary_output("", ctx, call_latency=0.0)
+            return
 
         duration_s = _estimate_segment_duration_s(
             segment["segment_start_ts"], segment["segment_end_ts"], frame_descriptions
@@ -335,7 +361,7 @@ class CommentaryAgent(Agent):
         )
 
         # Pending user questions (A-class commands) — answer first, then commentary.
-        pending_questions = list(_row_get_optional(segment, "pending_questions", []) or [])
+        # (already read above for low-signal short-circuit check)
         question_hint = ""
         question_directive = ""
         if pending_questions:
@@ -371,44 +397,53 @@ class CommentaryAgent(Agent):
     def _collect_action(event: ChatResponseEvent, ctx: RunnerContext) -> None:
         """Emit output with generated commentary; update rolling history."""
         call_latency = time.perf_counter() - ctx.short_term_memory.get("req_sent_at")
-        timing_log_path = ctx.get_action_config_value("timing_log_path")
-        _log_timing(
-            ctx.short_term_memory.get("segment_id"),
-            "commentary",
-            call_latency,
-            timing_log_path,
-        )
-
         commentary_script = event.response.content
+        _emit_commentary_output(commentary_script, ctx, call_latency)
 
-        max_history = int(ctx.get_action_config_value("max_description_history"))
-        prev_segments_size = int(ctx.get_action_config_value("prev_segments_size"))
-        prev_segment_top_k = int(ctx.get_action_config_value("prev_segment_top_k"))
 
-        # Rolling history: previous commentary scripts.
-        prev_scripts = ctx.short_term_memory.get("prev_scripts") or []
-        prev_scripts.append(commentary_script)
-        if len(prev_scripts) > max_history:
-            prev_scripts = prev_scripts[-max_history:]
-        ctx.short_term_memory.set("prev_scripts", prev_scripts)
+def _emit_commentary_output(commentary_script: str, ctx, call_latency: float) -> None:
+    """Update rolling history + emit OutputEvent.
 
-        # Rolling history: top-K event frames per past segment, capped at N segments.
-        current_fds = ctx.short_term_memory.get("current_frame_descs") or []
-        truncated = select_top_event_frames(current_fds, k=prev_segment_top_k)
-        prev_fds = ctx.short_term_memory.get("prev_frame_descs") or []
-        prev_fds.append(truncated)
-        if len(prev_fds) > prev_segments_size:
-            prev_fds = prev_fds[-prev_segments_size:]
-        ctx.short_term_memory.set("prev_frame_descs", prev_fds)
+    Shared between _collect_action (after LLM response) and _generate_action's
+    low-signal short-circuit (no LLM call). Reads action config values that
+    must be registered on both 'generate' and 'collect' actions.
+    """
+    timing_log_path = ctx.get_action_config_value("timing_log_path")
+    _log_timing(
+        ctx.short_term_memory.get("segment_id"),
+        "commentary",
+        call_latency,
+        timing_log_path,
+    )
 
-        ctx.send_event(
-            OutputEvent(
-                output={
-                    "segment_id": ctx.short_term_memory.get("segment_id"),
-                    "segment_start_ts": ctx.short_term_memory.get("segment_start_ts"),
-                    "segment_end_ts": ctx.short_term_memory.get("segment_end_ts"),
-                    "commentary_script": commentary_script,
-                    "call_timing": {"latency_s": round(call_latency, 2)},
-                }
-            )
+    max_history = int(ctx.get_action_config_value("max_description_history"))
+    prev_segments_size = int(ctx.get_action_config_value("prev_segments_size"))
+    prev_segment_top_k = int(ctx.get_action_config_value("prev_segment_top_k"))
+
+    # Rolling history: previous commentary scripts.
+    prev_scripts = ctx.short_term_memory.get("prev_scripts") or []
+    prev_scripts.append(commentary_script)
+    if len(prev_scripts) > max_history:
+        prev_scripts = prev_scripts[-max_history:]
+    ctx.short_term_memory.set("prev_scripts", prev_scripts)
+
+    # Rolling history: top-K event frames per past segment, capped at N segments.
+    current_fds = ctx.short_term_memory.get("current_frame_descs") or []
+    truncated = select_top_event_frames(current_fds, k=prev_segment_top_k)
+    prev_fds = ctx.short_term_memory.get("prev_frame_descs") or []
+    prev_fds.append(truncated)
+    if len(prev_fds) > prev_segments_size:
+        prev_fds = prev_fds[-prev_segments_size:]
+    ctx.short_term_memory.set("prev_frame_descs", prev_fds)
+
+    ctx.send_event(
+        OutputEvent(
+            output={
+                "segment_id": ctx.short_term_memory.get("segment_id"),
+                "segment_start_ts": ctx.short_term_memory.get("segment_start_ts"),
+                "segment_end_ts": ctx.short_term_memory.get("segment_end_ts"),
+                "commentary_script": commentary_script,
+                "call_timing": {"latency_s": round(call_latency, 2)},
+            }
         )
+    )

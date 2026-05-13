@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -9,6 +10,8 @@ from nv_demo.commentary.commentary_agent import (
     SYSTEM_PROMPT, format_timeline, estimate_segment_duration_s, CHARS_PER_SECOND,
 )
 from eval.cache import VLMCache
+
+_RETRY_BACKOFFS_SEC = (10, 30, 60, 120)
 
 
 @dataclass
@@ -61,10 +64,12 @@ def generate_commentary(
     segment_start_ts: str,
     segment_end_ts: str,
     cache: VLMCache,
+    short_circuit: bool = True,
 ) -> str:
     # Short-circuit low-signal segments — no LLM call.
     # Mirrors production CommentaryAgent._generate_action's short-circuit.
-    if _is_low_signal(frame_descriptions):
+    # Pass short_circuit=False to disable (for ablation comparisons).
+    if short_circuit and _is_low_signal(frame_descriptions):
         return ""
 
     key = commentary_cache_key(
@@ -77,14 +82,27 @@ def generate_commentary(
         return cached[0]["text"]
 
     user_message = _build_user_message(frame_descriptions, segment_start_ts, segment_end_ts)
-    resp = client.chat.completions.create(
-        model=config.model,
-        messages=[
-            {"role": "system", "content": config.system_prompt},
-            {"role": "user", "content": user_message},
-        ],
-        **config.additional_kwargs,
-    )
-    text = resp.choices[0].message.content
-    cache.put(key, [{"text": text}])
-    return text
+
+    last_exc: Exception | None = None
+    for i, backoff in enumerate((0,) + _RETRY_BACKOFFS_SEC):
+        if backoff:
+            print(f"[commentary] retrying after {type(last_exc).__name__} "
+                  f"(attempt {i + 1}, sleep {backoff}s)", flush=True)
+            time.sleep(backoff)
+        try:
+            resp = client.chat.completions.create(
+                model=config.model,
+                messages=[
+                    {"role": "system", "content": config.system_prompt},
+                    {"role": "user", "content": user_message},
+                ],
+                **config.additional_kwargs,
+            )
+            text = resp.choices[0].message.content
+            cache.put(key, [{"text": text}])
+            return text
+        except Exception as e:
+            last_exc = e
+    raise RuntimeError(
+        f"generate_commentary failed after {1 + len(_RETRY_BACKOFFS_SEC)} attempts"
+    ) from last_exc

@@ -14,6 +14,9 @@ from eval.cache import VLMCache
 from eval.commentary.runner import CommentaryRunConfig, generate_commentary
 from eval.commentary.judge import judge_commentary, aggregate_commentary_judge_results
 from eval.reporting.commentary_markdown import render_commentary_report
+from eval.commentary.programmatic_metrics import (
+    compute_silence_rate, compute_replay_past_tense_rate,
+)
 
 
 def _load_per_segment(frame_eval_dir: Path) -> dict[str, dict]:
@@ -68,6 +71,9 @@ def main():
     p.add_argument("--limit", type=int, default=None, help="limit segments (debug)")
     p.add_argument("--prompt-file", default=None,
                    help="override commentary SYSTEM_PROMPT with file contents")
+    p.add_argument("--no-short-circuit", action="store_true",
+                   help="disable the code-level short-circuit for low-signal segments "
+                        "(force LLM call on every segment, for ablation comparison)")
     args = p.parse_args()
 
     resource = Path(args.resource_dir).resolve()
@@ -122,6 +128,7 @@ def main():
             frame_descriptions=frame_descriptions,
             segment_start_ts=seg_start_ts, segment_end_ts=seg_end_ts,
             cache=commentary_cache,
+            short_circuit=not args.no_short_circuit,
         )
 
         gt_events = events_in_segment(seg, bundle.v2)
@@ -165,6 +172,8 @@ def main():
         })
 
     metrics = aggregate_commentary_judge_results(judge_items)
+    silence_metrics = compute_silence_rate(per_seg_dump)
+    replay_metrics = compute_replay_past_tense_rate(per_seg_dump, per_segment_frame_data)
     n_events = sum(1 for it in judge_items if it["primary_event"] != "empty")
     cache_hit_rate = cache_hits / cache_total if cache_total else 0.0
 
@@ -172,6 +181,7 @@ def main():
         run_name=args.name, commentary_model=args.model, judge_model=args.judge_model,
         frame_source=args.frame_eval_name, n_segments=len(judge_items),
         n_events=n_events, cache_hit_rate=cache_hit_rate, metrics=metrics,
+        silence_metrics=silence_metrics, replay_metrics=replay_metrics,
     )
     (out_dir / "commentary_report.md").write_text(md)
 
@@ -193,6 +203,17 @@ def main():
                 "avg_event_coverage": v.avg_event_coverage,
                 "hallucination_rate": v.hallucination_rate}
             for k, v in metrics.per_event_type.items()
+        },
+        "silence_metrics": {
+            "silence_rate": silence_metrics.silence_rate,
+            "n_target": silence_metrics.n_target,
+            "n_silent": silence_metrics.n_silent,
+            "avg_len_target": silence_metrics.avg_len_target,
+        },
+        "replay_metrics": {
+            "past_tense_rate": replay_metrics.past_tense_rate,
+            "n_target": replay_metrics.n_target,
+            "n_past": replay_metrics.n_past,
         },
     }
     (out_dir / "commentary_report.json").write_text(
