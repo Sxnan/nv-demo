@@ -93,10 +93,11 @@ def _mean(xs: list[float]) -> float:
 
 
 def _aggregate(items: list[dict]) -> CommentaryJudgeMetrics:
-    fact = [it["judgment"]["factual_accuracy"] for it in items]
+    fact = [it["judgment"]["factual_accuracy"] for it in items
+            if it["judgment"].get("factual_accuracy") is not None]
     cov = [it["judgment"]["event_coverage"] for it in items
            if it["judgment"].get("event_coverage") is not None]
-    halu = [1 if it["judgment"]["hallucination"] else 0 for it in items]
+    halu = [1 if it["judgment"].get("hallucination") else 0 for it in items]
 
     per_class: dict[str, ClassRecall] = {}
     for it in items:
