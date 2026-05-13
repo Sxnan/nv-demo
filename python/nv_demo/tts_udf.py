@@ -46,6 +46,18 @@ from nv_demo.tts import TTSProvider, TTSProviderError, TTSResult, make_provider
 _WAV_HEADER_SIZE = 44
 
 
+def _silent_wav() -> bytes:
+    # 空 commentary 时返回 0-frame WAV，让 mux 端的 _pad_wav_with_silence
+    # 把它拉到视频时长 — 否则下游收到 None 整段视频被丢弃。
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(24000)
+        w.writeframes(b"")
+    return buf.getvalue()
+
+
 def _wav_duration(audio_bytes: bytes) -> float:
     """从 WAV 字节计算时长（秒）。"""
     try:
@@ -658,7 +670,7 @@ def create_synthesize_audio_udf(config: TTSConfig):
     @pf.udf(return_dtype=pf.DataType.binary())
     def synthesize_audio_udf(segment_id, commentary_script):
         if not commentary_script:
-            return None
+            return _silent_wav()
 
         t0 = time.perf_counter()
 
