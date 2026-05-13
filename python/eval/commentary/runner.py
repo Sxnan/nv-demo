@@ -34,6 +34,8 @@ def commentary_cache_key(*, model: str, system_prompt: str,
 
 def _build_user_message(frame_descriptions: list[dict[str, Any]],
                         segment_start_ts: str, segment_end_ts: str) -> str:
+    """Build the user message for high-signal segments. Low-signal segments
+    are short-circuited by generate_commentary and never reach this function."""
     timeline = format_timeline(frame_descriptions)
     duration_s = estimate_segment_duration_s(segment_start_ts, segment_end_ts, frame_descriptions)
     target_chars = int(duration_s * CHARS_PER_SECOND)
@@ -46,6 +48,11 @@ def _build_user_message(frame_descriptions: list[dict[str, Any]],
     return timeline + length_hint
 
 
+def _is_low_signal(frame_descriptions: list[dict[str, Any]]) -> bool:
+    """True when no frame in this segment has an event_type set."""
+    return not any(fd.get("event_type") for fd in frame_descriptions)
+
+
 def generate_commentary(
     *,
     client,
@@ -55,6 +62,11 @@ def generate_commentary(
     segment_end_ts: str,
     cache: VLMCache,
 ) -> str:
+    # Short-circuit low-signal segments — no LLM call.
+    # Mirrors production CommentaryAgent._generate_action's short-circuit.
+    if _is_low_signal(frame_descriptions):
+        return ""
+
     key = commentary_cache_key(
         model=config.model,
         system_prompt=config.system_prompt,

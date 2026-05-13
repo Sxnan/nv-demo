@@ -66,6 +66,8 @@ def main():
     p.add_argument("--model", default=os.getenv("EVAL_COMMENTARY_MODEL", "qwen3.6-plus"))
     p.add_argument("--judge-model", default=os.getenv("EVAL_COMMENTARY_JUDGE_MODEL", "qwen3.6-plus"))
     p.add_argument("--limit", type=int, default=None, help="limit segments (debug)")
+    p.add_argument("--prompt-file", default=None,
+                   help="override commentary SYSTEM_PROMPT with file contents")
     args = p.parse_args()
 
     resource = Path(args.resource_dir).resolve()
@@ -88,6 +90,10 @@ def main():
         segments = segments[:args.limit]
 
     cfg = CommentaryRunConfig(name=args.name, model=args.model)
+    if args.prompt_file:
+        cfg.system_prompt = Path(args.prompt_file).read_text()
+        print(f"[run_commentary_eval] using prompt override from {args.prompt_file} "
+              f"({len(cfg.system_prompt)} chars)")
     judge_items: list[dict] = []
     per_seg_dump: list[dict] = []
     cache_hits = 0
