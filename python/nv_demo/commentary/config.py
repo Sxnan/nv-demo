@@ -11,6 +11,7 @@ LLM_CONNECTION = "llm_connection"
 _BAILIAN_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 _DEFAULT_FRAME_DESC_MODEL = "qwen3.6-flash"
 _DEFAULT_COMMENTARY_MODEL = "qwen3.6-plus"
+_DEFAULT_VERIFIER_MODEL = "qwen3.6-plus"
 _DEFAULT_MAX_HISTORY = 5
 _DEFAULT_PREV_SEGMENTS = 5
 _DEFAULT_PREV_SEGMENT_TOP_K = 5
@@ -45,6 +46,12 @@ class CommentaryConfig:
     enable_thinking: bool
     timing_log_path: str = ""
     frame_desc_parallelism: int = 2
+    # Commentary fact-check verifier. Runs after commentary generation.
+    # If disabled, commentary is emitted verbatim. If enabled, an extra
+    # LLM call decides whether the commentary is grounded; if not, the
+    # output is replaced with empty string.
+    verifier_enabled: bool = True
+    verifier_model: str = _DEFAULT_VERIFIER_MODEL
 
     @classmethod
     def from_env(cls) -> "CommentaryConfig":
@@ -55,6 +62,9 @@ class CommentaryConfig:
 
         enable_thinking_raw = os.getenv("NV_COMMENTARY_ENABLE_THINKING", "false").lower()
         enable_thinking = enable_thinking_raw in ("1", "true", "yes")
+
+        verifier_enabled_raw = os.getenv("NV_COMMENTARY_VERIFIER_ENABLED", "true").lower()
+        verifier_enabled = verifier_enabled_raw in ("1", "true", "yes")
 
         return cls(
             llm_api_key=api_key,
@@ -73,6 +83,8 @@ class CommentaryConfig:
             enable_thinking=enable_thinking,
             timing_log_path=os.getenv("NV_TIMING_LOG_PATH", ""),
             frame_desc_parallelism=int(os.getenv("NV_FRAME_DESC_PARALLELISM", "2")),
+            verifier_enabled=verifier_enabled,
+            verifier_model=os.getenv("NV_COMMENTARY_VERIFIER_MODEL", _DEFAULT_VERIFIER_MODEL),
         )
 
     @property

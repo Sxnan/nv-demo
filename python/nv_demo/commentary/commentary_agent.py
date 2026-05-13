@@ -13,6 +13,7 @@ from flink_agents.api.events.event import InputEvent, OutputEvent
 from flink_agents.api.resource import ResourceDescriptor, ResourceName, ResourceType
 from flink_agents.api.runner_context import RunnerContext
 
+from nv_demo.commentary.commentary_verifier import should_emit_commentary
 from nv_demo.commentary.config import LLM_CONNECTION, CommentaryConfig
 from nv_demo.commentary.frame_summary import select_top_event_frames
 from nv_demo.timing import log_timing as _log_timing
@@ -285,6 +286,10 @@ class CommentaryAgent(Agent):
             max_description_history=str(config.max_description_history),
             prev_segments_size=str(config.prev_segments_size),
             prev_segment_top_k=str(config.prev_segment_top_k),
+            verifier_enabled=str(config.verifier_enabled),
+            verifier_model=config.verifier_model,
+            verifier_api_key=config.llm_api_key,
+            verifier_base_url=config.llm_base_url,
         )
         self.add_action("generate", [InputEvent], CommentaryAgent._generate_action,
                          **action_config)
@@ -398,10 +403,51 @@ class CommentaryAgent(Agent):
         ctx.send_event(ChatRequestEvent(model=_COMMENTARY_MODEL, messages=messages))
 
     def _collect_action(event: ChatResponseEvent, ctx: RunnerContext) -> None:
-        """Emit output with generated commentary; update rolling history."""
+        """Emit output with generated commentary; update rolling history.
+
+        Runs the LLM verifier as a fact-check gate (when enabled): if the
+        verifier flags fabrication, the commentary text is replaced with
+        empty string before emission. The 5-min rolling history is still
+        updated with the original (un-suppressed) text so the next segment
+        keeps narrative continuity.
+        """
         call_latency = time.perf_counter() - ctx.short_term_memory.get("req_sent_at")
         commentary_script = event.response.content
+        commentary_script = _maybe_suppress_via_verifier(commentary_script, ctx)
         _emit_commentary_output(commentary_script, ctx, call_latency)
+
+
+_VERIFIER_CLIENT = None
+
+
+def _maybe_suppress_via_verifier(commentary_script: str, ctx) -> str:
+    """If verifier enabled and verifier flags fabrication, return ""."""
+    if ctx.get_action_config_value("verifier_enabled") != "True":
+        return commentary_script
+    if not commentary_script or len(commentary_script.strip()) <= 12:
+        return commentary_script
+    frame_descriptions = ctx.short_term_memory.get("current_frame_descs") or []
+    if not frame_descriptions:
+        return commentary_script
+
+    global _VERIFIER_CLIENT
+    if _VERIFIER_CLIENT is None:
+        from openai import OpenAI
+        _VERIFIER_CLIENT = OpenAI(
+            api_key=ctx.get_action_config_value("verifier_api_key"),
+            base_url=ctx.get_action_config_value("verifier_base_url"),
+            max_retries=2, timeout=30.0,
+        )
+
+    should_emit, residual_fabs = should_emit_commentary(
+        client=_VERIFIER_CLIENT,
+        model=ctx.get_action_config_value("verifier_model"),
+        commentary=commentary_script,
+        frame_descriptions=frame_descriptions,
+    )
+    if not should_emit:
+        return ""
+    return commentary_script
 
 
 def _emit_commentary_output(commentary_script: str, ctx, call_latency: float) -> None:
