@@ -46,8 +46,10 @@ _SYSTEM_PROMPT = """\
 - 输出「根据画面显示」「从视频中可以看到」等暴露 AI 身份的表达
 - 连续两个感叹号、「太棒了」等空洞词汇
 - 提及"帧"、"Frame"、"画面"等技术术语"""
+SYSTEM_PROMPT = _SYSTEM_PROMPT
 
 _CHARS_PER_SECOND = 3.5
+CHARS_PER_SECOND = _CHARS_PER_SECOND
 
 
 def _row_get_optional(row, key, default):
@@ -83,6 +85,9 @@ def _estimate_segment_duration_s(
 
     duration = max(ts_duration, offset_duration)
     return duration if duration > 0 else 30.0
+
+
+estimate_segment_duration_s = _estimate_segment_duration_s
 
 
 def _offset_ms_to_mmss(offset_ms: int) -> str:
@@ -121,6 +126,9 @@ def _format_timeline(frame_descriptions: list[dict[str, Any]]) -> str:
     return "视频帧时间线：\n\n" + "\n".join(lines)
 
 
+format_timeline = _format_timeline
+
+
 class CommentaryAgent(Agent):
     """Generates Chinese sports commentary from frame descriptions.
 
@@ -147,6 +155,9 @@ class CommentaryAgent(Agent):
             "collect", [ChatResponseEvent],
             CommentaryAgent._collect_action,
             timing_log_path=config.timing_log_path,
+            max_description_history=str(config.max_description_history),
+            prev_segments_size=str(config.prev_segments_size),
+            prev_segment_top_k=str(config.prev_segment_top_k),
         )
 
     def _generate_action(event: InputEvent, ctx: RunnerContext) -> None:
@@ -257,20 +268,24 @@ class CommentaryAgent(Agent):
 
         commentary_script = event.response.content
 
-        # Update prev_scripts (existing).
+        max_history = int(ctx.get_action_config_value("max_description_history"))
+        prev_segments_size = int(ctx.get_action_config_value("prev_segments_size"))
+        prev_segment_top_k = int(ctx.get_action_config_value("prev_segment_top_k"))
+
+        # Rolling history: previous commentary scripts.
         prev_scripts = ctx.short_term_memory.get("prev_scripts") or []
         prev_scripts.append(commentary_script)
-        if len(prev_scripts) > 5:
-            prev_scripts = prev_scripts[-5:]
+        if len(prev_scripts) > max_history:
+            prev_scripts = prev_scripts[-max_history:]
         ctx.short_term_memory.set("prev_scripts", prev_scripts)
 
-        # Update prev_frame_descs (new): top-5 event frames per segment, last 5 segments.
+        # Rolling history: top-K event frames per past segment, capped at N segments.
         current_fds = ctx.short_term_memory.get("current_frame_descs") or []
-        truncated = select_top_event_frames(current_fds, k=5)
+        truncated = select_top_event_frames(current_fds, k=prev_segment_top_k)
         prev_fds = ctx.short_term_memory.get("prev_frame_descs") or []
         prev_fds.append(truncated)
-        if len(prev_fds) > 5:
-            prev_fds = prev_fds[-5:]
+        if len(prev_fds) > prev_segments_size:
+            prev_fds = prev_fds[-prev_segments_size:]
         ctx.short_term_memory.set("prev_frame_descs", prev_fds)
 
         ctx.send_event(
