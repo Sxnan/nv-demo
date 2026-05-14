@@ -79,6 +79,12 @@ class BurnInOptions:
     video_codec:         输出 video codec（默认 h264，与 RTMP/HLS 兼容）
     video_preset:        H.264 preset（ultrafast 平衡延迟，slow 平衡质量）
     video_crf:           H.264 crf（23 默认；越小越好越大；18-28 常用）
+    keyframe_interval_sec: IDR 间隔（秒）。libx264 默认 keyint=250 帧（10s）+
+                         scenecut=40 让 IDR 完全跟内容走 — 平稳镜头段（如远景、
+                         定格）可能 5-7s 没有 IDR，nginx-rtmp hls_fragment=2s
+                         只能切到下一个 IDR，HLS 段被拉长 → player buffer 紧张
+                         强制 seek live tail，体感"画面跳几秒"。设 1.0 与源端
+                         ffmpeg `-g 25 -keyint_min 25` 对齐。
     """
     font_path: str = DEFAULT_FONT_PATH
     font_size_ratio: float = 0.06
@@ -90,6 +96,7 @@ class BurnInOptions:
     video_codec: str = "h264"
     video_preset: str = "ultrafast"
     video_crf: int = 23
+    keyframe_interval_sec: float = 1.0
 
 
 def _normalize_cues(cues) -> List[Tuple[int, int, str]]:
@@ -290,9 +297,14 @@ def burn_in_video_stream(
     out_v_stream.pix_fmt = "yuv420p"
     # Match input time_base so PTS arithmetic stays integer-clean
     out_v_stream.time_base = in_v_stream.time_base
+    # Force IDR cadence so nginx-rtmp hls_fragment can cut on regular boundaries
+    # (see BurnInOptions.keyframe_interval_sec docstring for why).
+    keyint = max(1, int(round(float(fps) * options.keyframe_interval_sec)))
     out_v_stream.codec_context.options = {
         "preset": options.video_preset,
         "crf": str(options.video_crf),
+        "g": str(keyint),
+        "keyint_min": str(keyint),
     }
 
     cues_normalized = _normalize_cues(cues) if cues else []
