@@ -159,84 +159,51 @@ class MuxConfig:
 _carryover_pcm: Optional[bytes] = None
 
 
-def _pad_wav_with_silence(wav_bytes: bytes, target_duration: float) -> bytes:
-    """给 WAV 音频填充静音到目标时长，仅在音频 < target 时填充。"""
+def _wav_duration(wav_bytes: bytes) -> float:
+    """Return duration in seconds of a WAV bytestring. Returns 0.0 on error."""
+    if not wav_bytes:
+        return 0.0
     try:
         with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
             rate = wf.getframerate()
-            ch = wf.getnchannels()
-            sw = wf.getsampwidth()
             frames = wf.getnframes()
-            duration = frames / rate if rate > 0 else 0.0
-
-        if duration >= target_duration:
-            return wav_bytes  # 不需要填充
-
-        needed_frames = int((target_duration - duration) * rate)
-        silence = b"\x00" * (needed_frames * ch * sw)
-
-        buf = io.BytesIO()
-        with wave.open(buf, "wb") as wf_out:
-            wf_out.setnchannels(ch)
-            wf_out.setsampwidth(sw)
-            wf_out.setframerate(rate)
-            wf_out.writeframes(wav_bytes[44:])
-            wf_out.writeframes(silence)
-        return buf.getvalue()
-    except Exception as e:
-        print(f"[mux_udf] 静音填充失败: {e}")
-        return wav_bytes
+            return frames / rate if rate > 0 else 0.0
+    except Exception:
+        return 0.0
 
 
-def _prepend_carryover(audio_bytes: bytes) -> bytes:
-    """将 carryover PCM 拼接到音频开头，返回新 WAV。"""
-    global _carryover_pcm
-    if _carryover_pcm is None or len(_carryover_pcm) == 0:
-        return audio_bytes
+def _make_silence_pcm(duration_ms: int, rate: int, ch: int, sw: int) -> bytes:
+    if duration_ms <= 0:
+        return b""
+    frames = int(duration_ms / 1000.0 * rate)
+    return b"\x00" * (frames * ch * sw)
+
+
+def _truncate_carryover_to_budget(
+    carryover_wav: bytes,
+    budget_ms: int,
+) -> bytes:
+    """Truncate carryover audio to fit within `budget_ms`.
+
+    Spec invariant: truncated tail is DROPPED, never stashed to next-next
+    segment (no carryover chaining).
+    """
+    if not carryover_wav or budget_ms <= 0:
+        return b""
     try:
-        with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
+        with wave.open(io.BytesIO(carryover_wav), "rb") as wf:
             rate, ch, sw = wf.getframerate(), wf.getnchannels(), wf.getsampwidth()
-        combined = _carryover_pcm + audio_bytes[44:]
-        buf = io.BytesIO()
-        with wave.open(buf, "wb") as wf_out:
-            wf_out.setnchannels(ch)
-            wf_out.setsampwidth(sw)
-            wf_out.setframerate(rate)
-            wf_out.writeframes(combined)
-        _carryover_pcm = None
-        return buf.getvalue()
-    except Exception as e:
-        print(f"[mux_udf] carryover 拼接失败: {e}")
-        _carryover_pcm = None
-        return audio_bytes
-
-
-def _truncate_and_carryover(audio_bytes: bytes, max_duration: float,
-                            carryover_limit: Optional[float]) -> bytes:
-    """截断音频到目标时长，剩余部分存入 carryover。"""
-    global _carryover_pcm
-    try:
-        with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
-            rate = wf.getframerate()
-            ch = wf.getnchannels()
-            sw = wf.getsampwidth()
             frames = wf.getnframes()
-            duration = frames / rate if rate > 0 else 0.0
+            duration_ms = int(1000 * frames / rate) if rate > 0 else 0
 
-        if duration <= max_duration:
-            return audio_bytes  # 不需要截断
+        if duration_ms <= budget_ms:
+            return carryover_wav  # already fits
 
-        max_frames = int(max_duration * rate)
-        pcm = audio_bytes[44:]
+        max_frames = int(budget_ms / 1000.0 * rate)
+        pcm = carryover_wav[44:]  # skip WAV header
         trunc_pcm = pcm[:max_frames * ch * sw]
-        carry_pcm = pcm[max_frames * ch * sw:]
-
-        if carryover_limit is not None:
-            max_carry_frames = int(carryover_limit * rate)
-            if len(carry_pcm) > max_carry_frames * ch * sw:
-                carry_pcm = carry_pcm[:max_carry_frames * ch * sw]
-
-        _carryover_pcm = carry_pcm
+        dropped_ms = duration_ms - budget_ms
+        print(f"[mux_udf] carryover_truncated lost_ms={dropped_ms}")
 
         buf = io.BytesIO()
         with wave.open(buf, "wb") as wf_out:
@@ -246,28 +213,134 @@ def _truncate_and_carryover(audio_bytes: bytes, max_duration: float,
             wf_out.writeframes(trunc_pcm)
         return buf.getvalue()
     except Exception as e:
-        print(f"[mux_udf] 截断失败: {e}")
-        return audio_bytes
+        print(f"[mux_udf] carryover truncate failed: {e}")
+        return b""
 
 
-def _preprocess_audio(audio_bytes: bytes, video_duration_sec: float,
-                      config: MuxConfig) -> bytes:
-    """在合轨前对音频做 carryover 拼接、截断、填充静音处理。"""
-    # 1. carryover 拼接
-    if config.enable_carryover:
-        audio_bytes = _prepend_carryover(audio_bytes)
+def _extract_tts_tail(tts_wav: bytes, tail_ms: int) -> bytes:
+    """Return a WAV containing the last `tail_ms` of TTS audio."""
+    with wave.open(io.BytesIO(tts_wav), "rb") as wf:
+        rate, ch, sw = wf.getframerate(), wf.getnchannels(), wf.getsampwidth()
+        pcm = wf.readframes(wf.getnframes())
+    tail_frames = int(tail_ms / 1000.0 * rate)
+    tail_pcm = pcm[-(tail_frames * ch * sw):] if tail_frames > 0 else b""
 
-    # 2. 截断（音频 > 视频时），剩余部分存入 carryover
-    audio_bytes = _truncate_and_carryover(
-        audio_bytes, video_duration_sec,
-        config.carryover_limit if config.enable_carryover else None,
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf_out:
+        wf_out.setnchannels(ch)
+        wf_out.setsampwidth(sw)
+        wf_out.setframerate(rate)
+        wf_out.writeframes(tail_pcm)
+    return buf.getvalue()
+
+
+def _compose_final_audio(
+    carryover_wav: bytes,
+    tts_wav: bytes,
+    anchor_ms: int,
+    video_dur_ms: int,
+) -> bytes:
+    """Compose: [carryover @ pts=0] [silence] [tts @ anchor_ms] [silence to video_dur].
+
+    All segments share the TTS's sample_rate/channels/sample_width. If carryover
+    has different format, it's reformatted (not implemented — assume same fmt).
+    """
+    with wave.open(io.BytesIO(tts_wav), "rb") as wf:
+        rate = wf.getframerate()
+        ch = wf.getnchannels()
+        sw = wf.getsampwidth()
+        tts_pcm = wf.readframes(wf.getnframes())
+    tts_dur_ms = int(1000 * len(tts_pcm) / (rate * ch * sw))
+
+    # Carryover PCM
+    carryover_pcm = b""
+    carryover_dur_ms = 0
+    if carryover_wav:
+        try:
+            with wave.open(io.BytesIO(carryover_wav), "rb") as wf:
+                carryover_pcm = wf.readframes(wf.getnframes())
+                carryover_dur_ms = int(1000 * len(carryover_pcm) / (rate * ch * sw))
+        except Exception:
+            carryover_pcm = b""
+            carryover_dur_ms = 0
+
+    # Silence between carryover end and anchor_ms
+    gap_before_anchor_ms = max(0, anchor_ms - carryover_dur_ms)
+    silence_before_anchor = _make_silence_pcm(gap_before_anchor_ms, rate, ch, sw)
+
+    # Silence after TTS to fill to video_dur_ms (or truncate TTS if anchor + tts > video_dur)
+    tts_end_ms = anchor_ms + tts_dur_ms
+    if tts_end_ms > video_dur_ms:
+        keep_tts_ms = max(0, video_dur_ms - anchor_ms)
+        keep_frames = int(keep_tts_ms / 1000.0 * rate)
+        tts_pcm = tts_pcm[:keep_frames * ch * sw]
+        silence_after_tts = b""
+    else:
+        silence_after_tts_ms = video_dur_ms - tts_end_ms
+        silence_after_tts = _make_silence_pcm(silence_after_tts_ms, rate, ch, sw)
+
+    combined_pcm = carryover_pcm + silence_before_anchor + tts_pcm + silence_after_tts
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf_out:
+        wf_out.setnchannels(ch)
+        wf_out.setsampwidth(sw)
+        wf_out.setframerate(rate)
+        wf_out.writeframes(combined_pcm)
+    return buf.getvalue()
+
+
+def _preprocess_audio(
+    audio_bytes: bytes,
+    video_duration_sec: float,
+    anchor_ms: int,
+    config: MuxConfig,
+) -> bytes:
+    """Carryover-aware preprocessing with anchor support.
+
+    1. Pull previous carryover (_carryover_pcm)
+    2. Determine carryover_budget:
+       - tts_dur == 0 (silent commentary) → whole segment
+       - else → anchor_ms
+    3. Truncate carryover to budget (DROP excess; no chaining)
+    4. Compose final audio = [carryover @ pts=0] [silence] [tts @ anchor_ms] [silence to video_dur]
+    5. Stash overflow (if anchor + tts > video_dur) for next segment
+    """
+    global _carryover_pcm
+
+    video_dur_ms = int(video_duration_sec * 1000)
+    tts_dur_ms = int(_wav_duration(audio_bytes) * 1000)
+
+    # 1. Pull previous carryover
+    carryover_wav = _carryover_pcm
+    _carryover_pcm = None
+
+    # 2. Determine budget
+    if tts_dur_ms == 0:
+        carryover_budget_ms = video_dur_ms
+    else:
+        carryover_budget_ms = anchor_ms
+
+    # 3. Truncate carryover
+    if carryover_wav and config.enable_carryover:
+        carryover_wav = _truncate_carryover_to_budget(carryover_wav, carryover_budget_ms)
+    elif not config.enable_carryover:
+        carryover_wav = None
+
+    # 4. Compose final audio
+    final_wav = _compose_final_audio(
+        carryover_wav=carryover_wav,
+        tts_wav=audio_bytes,
+        anchor_ms=anchor_ms,
+        video_dur_ms=video_dur_ms,
     )
 
-    # 3. 填充静音（音频 < 视频时，防止 RTMP 音视频漂移）
-    if config.enable_padding:
-        audio_bytes = _pad_wav_with_silence(audio_bytes, video_duration_sec)
+    # 5. Stash overflow
+    if config.enable_carryover and anchor_ms + tts_dur_ms > video_dur_ms:
+        overflow_ms = (anchor_ms + tts_dur_ms) - video_dur_ms
+        _carryover_pcm = _extract_tts_tail(audio_bytes, overflow_ms)
 
-    return audio_bytes
+    return final_wav
 
 
 def _wav_to_aac_mp4(wav_bytes: bytes) -> bytes:
@@ -323,8 +396,8 @@ def _parse_cues_json(cues_json: Optional[str]) -> Optional[List[Tuple[int, int, 
     return cues or None
 
 
-def _write_subtitle_track(output, sub_stream, cues, video_duration_sec):
-    """Emit one mov_text packet per cue. Anchored to output mp4 pts=0."""
+def _write_subtitle_track(output, sub_stream, cues, video_duration_sec, anchor_ms: int = 0):
+    """Emit one mov_text packet per cue, shifted by anchor_ms."""
     from av.subtitles.subtitle import SubtitleSet
 
     tb = sub_stream.time_base
@@ -333,19 +406,21 @@ def _write_subtitle_track(output, sub_stream, cues, video_duration_sec):
     for begin_ms, end_ms, text in cues:
         if not text:
             continue
-        begin_s = begin_ms / 1000.0
-        end_s = end_ms / 1000.0
-        if begin_s >= video_duration_sec:
+        adj_begin_ms = begin_ms + anchor_ms
+        adj_end_ms = end_ms + anchor_ms
+        adj_begin_s = adj_begin_ms / 1000.0
+        adj_end_s = adj_end_ms / 1000.0
+        if adj_begin_s >= video_duration_sec:
             continue
-        end_s = min(end_s, video_duration_sec)
-        duration_ms = max(1, int(round((end_s - begin_s) * 1000)))
+        adj_end_s = min(adj_end_s, video_duration_sec)
+        duration_ms = max(1, int(round((adj_end_s - adj_begin_s) * 1000)))
 
         ass_line = f"0,0,Default,,0,0,0,,{text}".encode("utf-8")
         subset = SubtitleSet.create(
             text=ass_line,
             start=0,
             end=duration_ms * units_per_ms,
-            pts=int(round(begin_s * 1000)) * units_per_ms,
+            pts=int(round(adj_begin_s * 1000)) * units_per_ms,
         )
         pkt = sub_stream.codec_context.encode_subtitle(subset)
         pkt.stream = sub_stream
@@ -357,6 +432,7 @@ def mux_video_audio_with_subtitle(
     audio_bytes: bytes,
     cues: Optional[List[Tuple[int, int, str]]],
     config: MuxConfig,
+    anchor_ms: int = 0,
 ) -> bytes:
     """Core mux implementation, pure Python (no pyflink dependency).
 
@@ -373,8 +449,13 @@ def mux_video_audio_with_subtitle(
         else:
             video_duration_sec = float(video_in.duration / av.time_base)
 
-        # 音频预处理：carryover 拼接 + 截断 + 填充静音
-        audio_bytes = _preprocess_audio(audio_bytes, video_duration_sec, config)
+        # 音频预处理：anchor-aware carryover + 截断 + 填充静音（一步完成）
+        anchor_ms_clamped = max(0, min(int(anchor_ms), int(video_duration_sec * 1000) - 100))
+        audio_bytes = _preprocess_audio(
+            audio_bytes, video_duration_sec,
+            anchor_ms=anchor_ms_clamped, config=config,
+        )
+
         # WAV (pcm_s16le) → AAC mp4 so downstream FLV/RTMP can accept the
         # packets via the packet-remux sink (FLV doesn't support pcm_s16le).
         audio_bytes = _wav_to_aac_mp4(audio_bytes)
@@ -433,6 +514,7 @@ def mux_video_audio_with_subtitle(
                 v_base=v_base,
                 video_duration_sec=video_duration_sec,
                 options=config.burn_in_options,
+                anchor_ms=anchor_ms_clamped,
             )
 
             audio_iter = audio_in.demux(in_a_stream)
@@ -481,7 +563,7 @@ def mux_video_audio_with_subtitle(
                     break
 
             if out_s_stream is not None:
-                _write_subtitle_track(output, out_s_stream, cues, video_duration_sec)
+                _write_subtitle_track(output, out_s_stream, cues, video_duration_sec, anchor_ms=anchor_ms_clamped)
 
     return out_buf.getvalue()
 
@@ -532,6 +614,7 @@ def create_mux_video_audio_with_cues_udf(config: Optional[MuxConfig] = None):
         video_bytes: bytes,
         audio_bytes: bytes,
         cues_json: str,
+        anchor_ms: int,
     ) -> bytes:
         if video_bytes is None or audio_bytes is None:
             return None
@@ -540,7 +623,9 @@ def create_mux_video_audio_with_cues_udf(config: Optional[MuxConfig] = None):
 
         t0 = time.perf_counter()
         try:
-            result = mux_video_audio_with_subtitle(video_bytes, audio_bytes, cues, config)
+            result = mux_video_audio_with_subtitle(
+                video_bytes, audio_bytes, cues, config, anchor_ms=int(anchor_ms or 0),
+            )
         except Exception as e:  # noqa: BLE001
             print(f"视频音频合轨失败: {e}")
             return None

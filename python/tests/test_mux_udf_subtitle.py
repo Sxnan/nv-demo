@@ -234,6 +234,66 @@ class TestBurnInPath:
         assert _count_streams(result) == {"video": 1, "audio": 1, "subtitle": 0}
 
 
+# ───────────── anchor_ms subtitle offset ─────────────
+
+def _make_silent_wav(duration_s: float, sample_rate: int = 24000) -> bytes:
+    """Build a silent WAV of the given duration (helper for anchor tests)."""
+    from nv_demo.tts.audio_utils import wrap_pcm_as_wav
+    n_frames = int(duration_s * sample_rate)
+    silence_pcm = b"\x00\x00" * n_frames
+    return wrap_pcm_as_wav(silence_pcm, sample_rate=sample_rate, channels=1, bits=16)
+
+
+@pytest.fixture(scope="module")
+def small_h264_mp4_bytes():
+    """Create a tiny H264 MP4 (6s, 64x64, video-only) for anchor tests."""
+    out = io.BytesIO()
+    with av.open(out, mode="w", format="mp4") as oc:
+        stream = oc.add_stream("libopenh264", rate=25)
+        stream.width = 64
+        stream.height = 64
+        stream.pix_fmt = "yuv420p"
+        for i in range(25 * 6):
+            frame = av.VideoFrame(64, 64, "yuv420p")
+            for plane in frame.planes:
+                plane.update(bytes(plane.buffer_size))
+            for pkt in stream.encode(frame):
+                oc.mux(pkt)
+        for pkt in stream.encode(None):
+            oc.mux(pkt)
+    return out.getvalue()
+
+
+def test_subtitle_offset_by_anchor_ms(small_h264_mp4_bytes):
+    """字幕 cue.begin_ms 应该加 anchor_ms 偏移。"""
+    cues = [(0, 1000, "测试字幕")]
+    config = MuxConfig(burn_in_subtitle=False, enable_subtitle=True)
+    out = mux_video_audio_with_subtitle(
+        video_bytes=small_h264_mp4_bytes,
+        audio_bytes=_make_silent_wav(1.0),
+        cues=cues,
+        config=config,
+        anchor_ms=2000,
+    )
+
+    # Re-parse the muxed mp4 and inspect subtitle pts.
+    # mov_text may emit a gap-filler packet at pts=0 before the real cue; scan
+    # all packets and assert that at least one lands at >= 1900ms (the anchor).
+    with av.open(io.BytesIO(out), mode="r") as ic:
+        subs = ic.streams.subtitles
+        assert len(subs) >= 1
+        sub_stream = subs[0]
+        pts_ms_values = [
+            float(pkt.pts * sub_stream.time_base) * 1000
+            for pkt in ic.demux(sub_stream)
+            if pkt.pts is not None
+        ]
+        assert pts_ms_values, "subtitle stream has no packets with a valid pts"
+        assert any(ms >= 1900 for ms in pts_ms_values), (
+            f"no subtitle packet at >= 1900ms (anchor=2000); found pts_ms={pts_ms_values}"
+        )
+
+
 # ───────────── C5/C6 regression — v/a path unchanged ─────────────
 
 class TestVideoAudioRegression:

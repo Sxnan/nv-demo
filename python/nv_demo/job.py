@@ -552,7 +552,7 @@ def main() -> None:
                 "cues_json",
                 synthesize_cues_udf(pf.col("segment_id"), pf.col("commentary_script"))
             )
-            .select("segment_id", "generated_audio_bytes", "cues_json")
+            .select("segment_id", "generated_audio_bytes", "cues_json", "anchor_ms")
         )
     else:
         narration_audio = (
@@ -564,7 +564,7 @@ def main() -> None:
                     log_commentary_udf(pf.col("segment_id"), pf.col("segment_start_ts"), pf.col("commentary_script"))
                 )
             )
-            .select("segment_id", "generated_audio_bytes")
+            .select("segment_id", "generated_audio_bytes", "anchor_ms")
         )
 
     # ── Join source + narration audio ─────────────────────────────────────────
@@ -584,6 +584,7 @@ def main() -> None:
                 "video_bytes",
                 "generated_audio_bytes",
                 "cues_json",
+                "anchor_ms",
             )
         )
     else:
@@ -600,6 +601,7 @@ def main() -> None:
                 "segment_end_ts",
                 "video_bytes",
                 "generated_audio_bytes",
+                "anchor_ms",
             )
         )
 
@@ -615,6 +617,7 @@ def main() -> None:
                     pf.col("video_bytes"),
                     pf.col("generated_audio_bytes"),
                     pf.col("cues_json"),
+                    pf.col("anchor_ms").cast(DataTypes.INT()),
                 )
             )
             .select(

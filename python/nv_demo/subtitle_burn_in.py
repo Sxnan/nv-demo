@@ -234,6 +234,7 @@ def burn_in_video_stream(
     v_base: int,
     video_duration_sec: float,
     options: Optional[BurnInOptions] = None,
+    anchor_ms: int = 0,
 ) -> None:
     """Decode `video_in` → PIL drawtext per-frame → encode H.264 to `output`.
 
@@ -244,6 +245,8 @@ def burn_in_video_stream(
       - `v_base` computed from caller's first video packet via _pts_baseline
         (so the burned video is anchored to pts=0 same as audio rebase)
       - `cues` may be list[tuple] or list[pyflink.common.Row] — auto-normalized
+      - `anchor_ms` shifts all cue timestamps so subtitle pixels align with the
+        audio anchor offset.
 
     No return value; mutates `output` by adding video stream + muxing packets.
     """
@@ -251,6 +254,12 @@ def burn_in_video_stream(
 
     if options is None:
         options = BurnInOptions()
+
+    # Shift cue timestamps by anchor_ms to align subtitle pixels with the
+    # audio's anchor offset. Downstream loops still read the (now shifted)
+    # cues variable.
+    if cues and anchor_ms:
+        cues = [(b + anchor_ms, e + anchor_ms, t) for (b, e, t) in _normalize_cues(cues)]
 
     # Load font (size scaled to video height, clamped to absolute minimum)
     height = in_v_stream.codec_context.height
