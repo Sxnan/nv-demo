@@ -28,6 +28,7 @@ import org.bytedeco.ffmpeg.avformat.AVFormatContext;
 import org.bytedeco.ffmpeg.avformat.AVIOContext;
 import org.bytedeco.ffmpeg.avformat.AVStream;
 import org.bytedeco.ffmpeg.avutil.AVDictionary;
+import org.bytedeco.ffmpeg.avutil.AVRational;
 import org.bytedeco.ffmpeg.global.avcodec;
 import org.bytedeco.ffmpeg.global.avformat;
 import org.bytedeco.ffmpeg.global.avutil;
@@ -46,6 +47,8 @@ import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -106,6 +109,88 @@ public class RtmpSinkFunction extends RichSinkFunction<RowData> {
     private transient long currentVideoFp;
     private transient long currentAudioFp;
 
+    // Real-time pacing — rate-based (not schedule-based).
+    //
+    // Each packet write is paced so that (wallclock_now - lastWriteWallclock)
+    // >= (pkt.pts - lastWritePts) in microseconds. This enforces strict 1x
+    // throughput against PTS rate without any catch-up bursts.
+    //
+    // Schedule-based pacing (anchor + (pts - anchorPts)) was tried first and
+    // observed to produce catch-up bursts: when upstream pipeline lags by 5s,
+    // schedule-based code computes sleepUs = -5s for every subsequent packet
+    // and writes them at full speed until PTS catches up to the schedule.
+    // Downstream nginx-rtmp then sees a burst of packets followed by paced
+    // tail → HLS .ts files arrive at nginx in bursts → player buffer drains
+    // → forced seek to live tail = "画面跳几秒".
+    //
+    // Rate-based pacing keeps inter-packet wallclock gap = PTS-delta whether
+    // sink is on-schedule or behind. Falling behind upstream just accumulates
+    // latency (carried forward indefinitely); rate stays 1x. Flink network
+    // buffer + backpressure handle accumulated upstream surplus.
+    //
+    // ffmpeg analog: still uses the same `av_gettime` / `av_usleep` libavutil
+    // primitives; difference is the schedule reference (last write, not first
+    // write).
+    private transient long lastWriteWallclockUs = -1L;
+    private transient long lastWritePtsUs = Long.MIN_VALUE;
+
+    // ─── Writer-thread infrastructure ──────────────────────────────────────
+    //
+    // Pacing (av_usleep) inside invoke() blocks the Flink task thread that
+    // runs the whole chain ending at this sink. While paced, no upstream
+    // record can be processed → backpressure propagates → entire pipeline
+    // is dragged to sink's 1x rate, even though its natural rate may be
+    // 1.04x. In practice we observed throughput drop to 0.979x and source
+    // HLS segments at risk of cleanup.
+    //
+    // Decouple: invoke() now only validates + enqueues; a dedicated writer
+    // thread dequeues and runs the existing demux + pace + RTMP write
+    // pipeline. Flink data thread returns instantly so upstream runs at
+    // natural rate; the bounded queue absorbs short-term upstream burst
+    // (4 segments × ~6MB ≈ 24MB, ~40s of buffered content). When queue is
+    // full, put() blocks → upstream backpressure resumes — bounded memory.
+    private static final int DEFAULT_QUEUE_CAPACITY = 4;
+    private static final String QUEUE_CAPACITY_ENV = "NV_SINK_QUEUE_CAPACITY";
+
+    private transient BlockingQueue<SegmentItem> writerQueue;
+    private transient Thread writerThread;
+    private transient volatile Throwable writerFailure;
+
+    /** Sentinel queue item that signals the writer thread to exit. */
+    private static final SegmentItem POISON_PILL =
+            new SegmentItem(null, null, null, null, null, 0L);
+
+    /** Immutable record passed from {@link #invoke} to the writer thread. */
+    private static final class SegmentItem {
+        final String segmentId;
+        final byte[] mediaBlob;
+        final String startTsStr;
+        final String endTsStr;
+        final String segTag;
+        final long sinkInMs;
+
+        SegmentItem(
+                String segmentId,
+                byte[] mediaBlob,
+                String startTsStr,
+                String endTsStr,
+                String segTag,
+                long sinkInMs) {
+            this.segmentId = segmentId;
+            this.mediaBlob = mediaBlob;
+            this.startTsStr = startTsStr;
+            this.endTsStr = endTsStr;
+            this.segTag = segTag;
+            this.sinkInMs = sinkInMs;
+        }
+
+        boolean isPoison() {
+            // POISON_PILL is the only instance with mediaBlob == null after
+            // invoke()'s null-check (invoke skips empty/null blobs entirely).
+            return mediaBlob == null;
+        }
+    }
+
     public RtmpSinkFunction(String url) {
         this(url, 18, "medium", 2, 5, 1000, false);
     }
@@ -135,6 +220,31 @@ public class RtmpSinkFunction extends RichSinkFunction<RowData> {
         }
         avformat.avformat_network_init();
         LOG.info("[RtmpSink] Opening RTMP sink with URL: {} (packet-remux mode)", url);
+
+        // Start writer thread + bounded queue so pacing doesn't block the
+        // Flink task thread. Capacity from env, default 4 segments.
+        int capacity = DEFAULT_QUEUE_CAPACITY;
+        String capEnv = System.getenv(QUEUE_CAPACITY_ENV);
+        if (capEnv != null) {
+            try {
+                int parsed = Integer.parseInt(capEnv.trim());
+                if (parsed > 0) {
+                    capacity = parsed;
+                }
+            } catch (NumberFormatException nfe) {
+                LOG.warn(
+                        "[RtmpSink] invalid {}={}; falling back to default {}",
+                        QUEUE_CAPACITY_ENV,
+                        capEnv,
+                        DEFAULT_QUEUE_CAPACITY);
+            }
+        }
+        writerQueue = new ArrayBlockingQueue<>(capacity);
+        writerFailure = null;
+        writerThread = new Thread(this::writerLoop, "rtmp-sink-writer");
+        writerThread.setDaemon(true);
+        writerThread.start();
+        LOG.info("[RtmpSink] writer thread started, queue capacity={}", capacity);
     }
 
     private static final int FIELD_SEGMENT_ID = 0;
@@ -147,6 +257,14 @@ public class RtmpSinkFunction extends RichSinkFunction<RowData> {
 
     @Override
     public void invoke(RowData value, Context context) throws Exception {
+        // Surface any failure from the writer thread (e.g. unrecoverable
+        // RTMP write error after all retries). Flink will restart this task.
+        Throwable failure = writerFailure;
+        if (failure != null) {
+            throw new IOException(
+                    "[RtmpSink] writer thread previously failed; failing this segment", failure);
+        }
+
         String segmentId =
                 value.isNullAt(FIELD_SEGMENT_ID)
                         ? null
@@ -196,13 +314,54 @@ public class RtmpSinkFunction extends RichSinkFunction<RowData> {
                 sinkInMs / 1000,
                 String.format("%03d", sinkInMs % 1000));
 
+        // Hand off to writer thread. put() blocks if queue is full → upstream
+        // backpressure (intentional, bounded memory). Returns immediately
+        // when there's room — Flink task thread is free to process next
+        // record from upstream.
+        SegmentItem item =
+                new SegmentItem(segmentId, mediaBlob, startTsStr, endTsStr, segTag, sinkInMs);
+        writerQueue.put(item);
+    }
+
+    /**
+     * Main loop of the dedicated writer thread.
+     *
+     * <p>Dequeues {@link SegmentItem}s, runs the same demux + pace + RTMP write logic that used to
+     * live inline in {@link #invoke}. Pacing's {@code av_usleep} blocks this thread only — Flink's
+     * task thread is unaffected.
+     */
+    private void writerLoop() {
+        try {
+            while (true) {
+                SegmentItem item = writerQueue.take();
+                if (item.isPoison()) {
+                    break;
+                }
+                writeOneSegment(item);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            LOG.warn("[RtmpSink] writer thread interrupted; exiting");
+        } catch (Throwable t) {
+            writerFailure = t;
+            LOG.error("[RtmpSink] writer thread failed; subsequent invoke() will fail-fast", t);
+        } finally {
+            LOG.info("[RtmpSink] writer thread exit");
+        }
+    }
+
+    /**
+     * Process one segment: write mp4 bytes to a temp file, then run packet remux + pacing + RTMP
+     * write via {@link #processClipWithRetry}. Logs {@code sink_out} timing at completion.
+     */
+    private void writeOneSegment(SegmentItem item) throws Exception {
         File tempFile = File.createTempFile("rtmp_media_", ".mp4");
         boolean processedOk = false;
         try {
             try (FileOutputStream fos = new FileOutputStream(tempFile)) {
-                fos.write(mediaBlob);
+                fos.write(item.mediaBlob);
             }
-            processClipWithRetry(tempFile, segmentId, startTsStr, endTsStr);
+            processClipWithRetry(tempFile, item.segmentId, item.startTsStr, item.endTsStr);
             processedOk = true;
         } finally {
             if (processedOk) {
@@ -222,8 +381,8 @@ public class RtmpSinkFunction extends RichSinkFunction<RowData> {
         long sinkOutMs = System.currentTimeMillis();
         LOG.info(
                 "[timing] sink_out seg={}... elapsed={}s finished_at={}.{}",
-                segTag,
-                String.format("%.2f", (sinkOutMs - sinkInMs) / 1000.0),
+                item.segTag,
+                String.format("%.2f", (sinkOutMs - item.sinkInMs) / 1000.0),
                 sinkOutMs / 1000,
                 String.format("%03d", sinkOutMs % 1000));
     }
@@ -407,6 +566,39 @@ public class RtmpSinkFunction extends RichSinkFunction<RowData> {
                     }
                 }
 
+                // Rate-based pacing: enforce inter-packet wallclock gap >= PTS
+                // gap. Audio and video share the same wallclock timeline
+                // (each pkt's PTS converted via its own outStream.time_base to
+                // microseconds). On the first packet, just anchor lastWrite;
+                // on subsequent packets, sleep so this write is at least PTS-
+                // delta wallclock later than the previous write. Backwards or
+                // zero PTS-delta (audio interleaved before video for same
+                // wallclock instant) → no sleep, write immediately.
+                if (pkt.pts() != avutil.AV_NOPTS_VALUE) {
+                    AVRational outTb = outStream.time_base();
+                    long pktPtsUs = pkt.pts() * 1_000_000L * outTb.num() / outTb.den();
+                    if (lastWriteWallclockUs >= 0 && pktPtsUs > lastWritePtsUs) {
+                        long ptsDeltaUs = pktPtsUs - lastWritePtsUs;
+                        long targetWallclockUs = lastWriteWallclockUs + ptsDeltaUs;
+                        long sleepUs = targetWallclockUs - avutil.av_gettime();
+                        // Skip sub-3ms sleeps: OS scheduling jitter > 1ms makes
+                        // tiny sleeps inaccurate and CPU-wasteful.
+                        if (sleepUs >= 3000L) {
+                            avutil.av_usleep((int) Math.min(sleepUs, Integer.MAX_VALUE));
+                        }
+                    }
+                    // Update lastWrite after potential sleep — use post-sleep
+                    // wallclock so subsequent packets pace from actual write
+                    // time (correctly accumulates delay when sink is late).
+                    // Use max() on PTS to keep monotonic; an A/V reorder where
+                    // pktPts < lastWritePts must NOT cause subsequent video
+                    // packets to compute negative delta vs the reordered low PTS.
+                    lastWriteWallclockUs = avutil.av_gettime();
+                    if (pktPtsUs > lastWritePtsUs) {
+                        lastWritePtsUs = pktPtsUs;
+                    }
+                }
+
                 int wrc = avformat.av_interleaved_write_frame(outFmt, pkt);
                 if (wrc < 0) {
                     throw new IOException("av_interleaved_write_frame failed: " + ffErr(wrc));
@@ -557,6 +749,27 @@ public class RtmpSinkFunction extends RichSinkFunction<RowData> {
     @Override
     public void close() throws Exception {
         LOG.info("[RtmpSink] Closing RTMP sink");
+
+        // Stop writer thread: drop queued segments (they're stale on cancel),
+        // send poison pill, wait briefly. Don't wait long — Flink cancel paths
+        // want timely shutdown. If the writer is mid-segment (paced), it will
+        // finish that segment then exit on the poison pill.
+        if (writerThread != null) {
+            try {
+                writerQueue.clear();
+                writerQueue.put(POISON_PILL);
+                writerThread.join(15_000);
+                if (writerThread.isAlive()) {
+                    LOG.warn("[RtmpSink] writer thread did not exit in 15s; interrupting");
+                    writerThread.interrupt();
+                    writerThread.join(3_000);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                LOG.warn("[RtmpSink] interrupted while waiting for writer thread");
+            }
+        }
+
         closeOutput();
         LOG.info("[RtmpSink] RTMP sink closed");
     }
