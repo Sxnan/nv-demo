@@ -35,6 +35,35 @@ GOAL_EVIDENCE_KEYWORDS = (
     "完成进球", "球进入球门", "进球瞬间", "进球有效",
 )
 
+# ROLEs where goal/score language is a spoiler (V-up-3).
+# Per spec invariant: 铺垫段 must not commit to outcomes. 平淡段 should not
+# generate goal-claim language either (defense in depth).
+_SPOILER_ROLES = ("铺垫段", "平淡段")
+
+
+def check_role_spoiler(role: str, commentary: str) -> tuple[bool, str | None]:
+    """Deterministic spoiler check based on ROLE.
+
+    Returns (allowed, reason):
+      - allowed=True, reason=None: commentary passes this check
+      - allowed=False, reason=str: commentary contains a forbidden token
+        for this ROLE; should suppress before invoking LLM verifier.
+
+    Fail-closed: any exception in matching → suppress (treat as spoiler).
+    """
+    try:
+        if role not in _SPOILER_ROLES:
+            return True, None
+        if not commentary:
+            return True, None
+        for pat in GOAL_LANGUAGE_PATTERNS:
+            if pat in commentary:
+                return False, f"premature_goal_in_{role}:{pat}"
+        return True, None
+    except Exception:
+        # Fail-closed: regex/lookup glitch → suppress
+        return False, "role_spoiler_check_error"
+
 
 def has_goal_evidence(frame_descriptions: list[dict[str, Any]]) -> bool:
     """True if frame_descriptions contain hard evidence that a goal happened.
@@ -153,6 +182,8 @@ VERIFIER_SYSTEM_PROMPT = """你是体育解说事实校验员。**默认严格�
 4. 至少一帧 description 出现进球关键词（"进入网窝"/"越过球门线"/"球已入网"/"皮球入网"/"送入网窝"/"完成进球"/"破门"）
 
 **任一证据不满足 → 一律编造**。不要被 commentary 的语气、其他描述细节、合理性推断带跑。
+
+**未来时态 / 预言式表达也算 goal 声明** — "即将破门 / 马上要进球 / 即将打破僵局 / 准备改写比分" 等。只要含 GOAL_LANGUAGE 词，不论时态都判 false（除非 §A 证据满足）。
 
 ## B. 比分变化类词汇 — "扳平 / 反超 / 领先 / 打破僵局 / 扩大领先"
 
@@ -280,20 +311,19 @@ def should_emit_commentary(
     model: str,
     commentary: str,
     frame_descriptions: list[dict[str, Any]],
+    role: str = "",
     timeout: float = 30.0,
 ) -> tuple[bool, list[str]]:
-    """Top-level gate: LLM verifier + deterministic evidence override.
+    """Top-level gate: V-up-3 + LLM verifier + deterministic evidence override.
 
     Returns (should_emit, residual_fabrications).
-    - should_emit=True → commentary is safe to emit.
-    - should_emit=False → suppress (emit "").
-    - residual_fabrications: any flagged items NOT overridden by the
-      deterministic check; for logging/debugging.
-
-    The override is the key value-add: the LLM verifier is unreliable
-    on borderline goal claims; the deterministic check rescues real
-    goal moments that the LLM mistakenly flagged.
     """
+    # Layer 1: V-up-3 ROLE-aware spoiler check (deterministic, fail-closed)
+    role_allowed, role_reason = check_role_spoiler(role, commentary)
+    if not role_allowed:
+        return False, [role_reason or "role_spoiler"]
+
+    # Layer 2: LLM verifier (existing)
     grounded, fabs = verify_commentary(
         client=client, model=model,
         commentary=commentary, frame_descriptions=frame_descriptions,
@@ -301,6 +331,7 @@ def should_emit_commentary(
     )
     if grounded:
         return True, []
+    # Layer 3: deterministic evidence override (existing)
     overridden, remaining = apply_evidence_override(
         commentary=commentary,
         frame_descriptions=frame_descriptions,

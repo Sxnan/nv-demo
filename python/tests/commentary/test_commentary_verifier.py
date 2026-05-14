@@ -263,3 +263,60 @@ def test_should_emit_commentary_keeps_truly_fabricated_suppressed():
     )
     assert should_emit is False
     assert "白衣7号头球破门" in remaining
+
+
+# ── V-up-3: ROLE-aware spoiler check ─────────────────────────────────────
+
+from nv_demo.commentary.commentary_verifier import check_role_spoiler
+from nv_demo.commentary.role_classifier import (
+    ROLE_BUILDUP, ROLE_EVENT, ROLE_TRANSITION, ROLE_REPLAY, ROLE_QUIET,
+)
+
+
+def test_role_spoiler_buildup_with_goal_language_suppresses():
+    """铺垫段 + 含 GOAL_LANGUAGE 词 → 抑制（剧透防护）"""
+    allowed, reason = check_role_spoiler(ROLE_BUILDUP, "白衣7号即将打破僵局！")
+    assert allowed is False
+    assert "premature_goal" in reason or "spoiler" in reason
+
+
+def test_role_spoiler_buildup_future_tense_suppresses():
+    allowed, reason = check_role_spoiler(ROLE_BUILDUP, "马上要进球了！")
+    assert allowed is False
+
+
+def test_role_spoiler_buildup_clean_anticipation_allowed():
+    """铺垫段 + 软铺垫语言 → 通过"""
+    allowed, reason = check_role_spoiler(
+        ROLE_BUILDUP, "白衣7号加速向禁区推进，节奏渐起……"
+    )
+    assert allowed is True
+    assert reason is None
+
+
+def test_role_spoiler_event_role_not_blocked_by_check():
+    """事件段 + GOAL_LANGUAGE → V-up-3 不拦截（交给后续 LLM verifier）"""
+    allowed, reason = check_role_spoiler(ROLE_EVENT, "白衣7号破门得分！")
+    assert allowed is True
+
+
+def test_role_spoiler_replay_role_not_blocked():
+    """回顾段 + 过去时进球叙述 → V-up-3 不拦截"""
+    allowed, reason = check_role_spoiler(
+        ROLE_REPLAY, "刚才那记破门，慢动作回看显示越位在先。"
+    )
+    assert allowed is True
+
+
+def test_role_spoiler_buildup_with_score_word_suppresses():
+    """铺垫段 + 比分变化词 → 抑制"""
+    allowed, reason = check_role_spoiler(
+        ROLE_BUILDUP, "白衣7号准备扳平比分。"
+    )
+    assert allowed is False
+
+
+def test_role_spoiler_quiet_role_with_goal_language_blocked():
+    """平淡段也不该出现 goal language — 同样抑制"""
+    allowed, reason = check_role_spoiler(ROLE_QUIET, "球员破门。")
+    assert allowed is False
