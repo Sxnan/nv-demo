@@ -2,9 +2,67 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from datetime import datetime
 from typing import Any
+
+
+def _force_certifi_ssl_cert_file() -> None:
+    """Override SSL_CERT_FILE to env-bundled certifi cacert.
+
+    Run_19 attempt #1/#2 crashed with `FileNotFoundError` deep in httpx
+    `create_ssl_context` → `ssl.create_default_context()`, because the in-JVM
+    pemja Python (used by flink_agents action-execute-operator) inherited an
+    `SSL_CERT_FILE` from the VVP container that pointed to a path which did
+    not exist in the env-tar layout. The wrapper's `run_python.sh` only
+    affects beam subprocess Python, not the JVM-embedded one — so we patch
+    the env at module import time, which fires before any LLM client init.
+
+    Diagnostics: print original `SSL_CERT_FILE` / `SSL_CERT_DIR`, whether
+    they exist, and where we redirected to. This runs once per pemja process
+    so the log volume is fine.
+    """
+    try:
+        import certifi
+    except ImportError as exc:
+        print(f"[commentary_agent] SSL bootstrap: certifi import failed: {exc!r}")
+        return
+
+    orig_file = os.environ.get("SSL_CERT_FILE")
+    orig_dir = os.environ.get("SSL_CERT_DIR")
+    orig_file_exists = bool(orig_file) and os.path.exists(orig_file)
+    orig_dir_exists = bool(orig_dir) and os.path.isdir(orig_dir)
+    certifi_path = certifi.where()
+    certifi_exists = os.path.exists(certifi_path)
+
+    print(
+        f"[commentary_agent] SSL bootstrap: "
+        f"SSL_CERT_FILE={orig_file!r} (exists={orig_file_exists}), "
+        f"SSL_CERT_DIR={orig_dir!r} (exists={orig_dir_exists}), "
+        f"certifi.where()={certifi_path!r} (exists={certifi_exists})"
+    )
+
+    if certifi_exists:
+        os.environ["SSL_CERT_FILE"] = certifi_path
+        # 清空 SSL_CERT_DIR：httpx create_ssl_context 是 if/elif，
+        # 只要 SSL_CERT_FILE 命中就不看 SSL_CERT_DIR；显式清空避免下游 lib
+        # 误读到不存在的目录。
+        os.environ["SSL_CERT_DIR"] = ""
+        print(
+            f"[commentary_agent] SSL bootstrap: forced SSL_CERT_FILE={certifi_path!r}, "
+            f"cleared SSL_CERT_DIR"
+        )
+    else:
+        print(
+            f"[commentary_agent] SSL bootstrap: certifi cacert missing at "
+            f"{certifi_path!r}, NOT overriding (this should not happen — "
+            f"check env tar layout)"
+        )
+
+
+_force_certifi_ssl_cert_file()
+
 
 from flink_agents.api.agents.agent import Agent
 from flink_agents.api.chat_message import ChatMessage, MessageRole
