@@ -21,6 +21,6 @@ def test_format_timeline_basic_shape():
     ]
     out = format_timeline(fds)
     assert "视频帧时间线" in out
-    assert "[00:00]" in out
+    assert "00:00, offset=0ms" in out
     assert "[goal, high]" in out
     assert "(1-0)" in out

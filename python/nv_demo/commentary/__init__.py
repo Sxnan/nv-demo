@@ -89,10 +89,42 @@ def generate_commentary(
     # missing columns are tolerated (default to None → "" / []) on the bypass
     # path where validated_df doesn't go through merge_commands.
     if cmd_df is None:
-        enriched_df = validated_df
+        # Bypass path: synthesize the two command columns. Flink's pf.lit(None)
+        # has no inferable type even after .cast(ARRAY) — Calcite refuses to
+        # build the literal. Use no-arg UDFs returning typed empty values.
+        # pending_questions flows downstream as JSON-STRING (see lookahead.py
+        # LOOKAHEAD_OUTPUT_TYPE rationale: LIST<STRING> hits ClassCastException
+        # during Table↔DataStream conversion). Bypass path emits "[]".
+        @pf.udf(return_dtype=pf.DataType.string())
+        def _empty_pending_questions_udf():
+            return "[]"
+
+        @pf.udf(return_dtype=pf.DataType.string())
+        def _empty_style_state_udf():
+            return ""
+
+        enriched_df = (
+            validated_df
+            .with_column("pending_questions", _empty_pending_questions_udf())
+            .with_column("style_state", _empty_style_state_udf())
+        )
     else:
         from nv_demo.commentary.command_merge import merge_commands
         enriched_df = merge_commands(validated_df, cmd_df, t_env, stream_id)
+
+    # ── Step 3.5: Lookahead (1-segment buffer) ────────────────────────────
+    # Adds `next_frame_descriptions` column so CommentaryAgent sees N+1.
+    # State: KeyedProcessFunction with PICKLED ValueState. Idle drop at
+    # NV_LOOKAHEAD_IDLE_DROP_MS (default 60s) — buffered last segment is
+    # silently dropped (no degraded commentary) when no successor arrives.
+    import os
+    from nv_demo.commentary.lookahead import apply_lookahead
+
+    enriched_df = apply_lookahead(
+        enriched_df, t_env,
+        stream_id=stream_id,
+        idle_drop_ms=int(os.getenv("NV_LOOKAHEAD_IDLE_DROP_MS", "60000")),
+    )
 
     # ── Step 4: Commentary (flink-agents) ─────────────────────────────────
     # key_selector partitions short_term_memory (prev_scripts, prev_frame_descs,
@@ -110,11 +142,17 @@ def generate_commentary(
     )
 
     commentary_row_stream = commentary_stream.map(
-        lambda s: Row(s["segment_id"], s["segment_start_ts"],
-                      s["segment_end_ts"], s["commentary_script"]),
+        lambda s: Row(
+            s["segment_id"], s["segment_start_ts"], s["segment_end_ts"],
+            s["commentary_script"],
+            int(s.get("anchor_ms", 0)),
+            s.get("role", "事件段"),
+        ),
         output_type=Types.ROW_NAMED(
-            ["segment_id", "segment_start_ts", "segment_end_ts", "commentary_script"],
-            [Types.STRING(), Types.STRING(), Types.STRING(), Types.STRING()],
+            ["segment_id", "segment_start_ts", "segment_end_ts",
+             "commentary_script", "anchor_ms", "role"],
+            [Types.STRING(), Types.STRING(), Types.STRING(),
+             Types.STRING(), Types.INT(), Types.STRING()],
         ),
     )
     return pf.from_table(t_env.from_data_stream(commentary_row_stream))
