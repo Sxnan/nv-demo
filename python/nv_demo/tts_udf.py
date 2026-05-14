@@ -46,9 +46,77 @@ from nv_demo.tts import TTSProvider, TTSProviderError, TTSResult, make_provider
 _WAV_HEADER_SIZE = 44
 
 
+# Silent-WAV path padding — adaptive to real cosyvoice synth latency.
+#
+# Without padding, segments with empty/failed commentary return silent WAV
+# in ~0.2-0.5s while real cosyvoice synthesis takes 3-5s. Inter-segment
+# tts_end gap variance becomes ~17s — a slow→fast pair produces a 14s+ gap
+# downstream at sink, which exceeds player buffer (≈9s) → "画面跳几秒".
+#
+# We pad the silent path to the rolling average of recent successful TTS
+# synthesize times — collapses the bimodal into a single peak. Adaptive
+# because cosyvoice latency drifts across hours/days (service load, voice
+# changes, text length): a hard-coded constant would mis-target.
+#
+# Override via env NV_TTS_SILENT_PADDING_SEC for tests/debug (forces fixed
+# value, ignores rolling avg). Set to 0 to disable padding entirely.
+_TTS_SILENT_PADDING_SEED_SEC = 3.0  # used before first sample arrives
+_TTS_SILENT_PADDING_WINDOW = 20  # rolling window size
+_TTS_SILENT_PADDING_OVERRIDE_RAW = os.getenv("NV_TTS_SILENT_PADDING_SEC")
+_TTS_SILENT_PADDING_OVERRIDE = (
+    float(_TTS_SILENT_PADDING_OVERRIDE_RAW)
+    if _TTS_SILENT_PADDING_OVERRIDE_RAW is not None
+    else None
+)
+_RECENT_TTS_SYNTH_TIMES: deque = deque(maxlen=_TTS_SILENT_PADDING_WINDOW)
+
+
+def _record_tts_synth_time(elapsed_s: float) -> None:
+    """Record a successful TTS synthesize call's elapsed wallclock time.
+
+    Used to drive adaptive silent-path padding. CPython deque.append is
+    GIL-atomic, so this is safe without explicit locking even across the
+    multiple beam-worker threads that may share this module's process.
+    """
+    if elapsed_s > 0:
+        _RECENT_TTS_SYNTH_TIMES.append(elapsed_s)
+
+
+def _current_silent_padding_sec() -> float:
+    """Decide silent-path padding for the next _silent_wav() call.
+
+    Returns rolling avg of last N=_TTS_SILENT_PADDING_WINDOW successful TTS
+    synth times, or the seed default if no samples yet. Env override
+    (NV_TTS_SILENT_PADDING_SEC) wins if set — useful for tests and for
+    forcing a fixed value during debugging.
+    """
+    if _TTS_SILENT_PADDING_OVERRIDE is not None:
+        return _TTS_SILENT_PADDING_OVERRIDE
+    if not _RECENT_TTS_SYNTH_TIMES:
+        return _TTS_SILENT_PADDING_SEED_SEC
+    # Snapshot to avoid len()=0 race after iter starts; deque-iter+sum is fine
+    # but we want both seen in one moment.
+    snapshot = tuple(_RECENT_TTS_SYNTH_TIMES)
+    if not snapshot:
+        return _TTS_SILENT_PADDING_SEED_SEC
+    return sum(snapshot) / len(snapshot)
+
+
 def _silent_wav() -> bytes:
-    # 空 commentary 时返回 0-frame WAV，让 mux 端的 _pad_wav_with_silence
-    # 把它拉到视频时长 — 否则下游收到 None 整段视频被丢弃。
+    """Return a 0-frame WAV; mux pads it to video duration.
+
+    Without this, empty/failed commentary segments would return None and the
+    mux UDF's `audio_bytes is None` guard would drop the whole segment from
+    the sink → visible 10s blank in the output.
+
+    Sleeps for `_current_silent_padding_sec()` before returning, to match
+    the latency of a real cosyvoice synth call. Collapses bimodal TTS time
+    distribution into a single peak, smoothing inter-segment gap variance
+    downstream at sink.
+    """
+    pad_s = _current_silent_padding_sec()
+    if pad_s > 0:
+        time.sleep(pad_s)
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
         w.setnchannels(1)
@@ -613,10 +681,12 @@ def _call_or_get_cached(
             )
 
     provider = _get_provider(config)
+    _synth_t0 = time.perf_counter()
     try:
         result = provider.synthesize(text_to_synthesize, request_id=str(segment_id))
     except TTSProviderError as exc:
-        # TTS 错误：记录详情到全局日志，返回 None（UDF 返回空字节）
+        # TTS 错误：记录详情到全局日志，返回 None。
+        # 注意：UDF 层会把 None 兜底成 _silent_wav()，不能直接 return None 让 mux 丢段。
         _TTS_ERROR_LOG[str(segment_id)] = {
             "error": str(exc),
             "original_text": commentary_script,
@@ -627,8 +697,19 @@ def _call_or_get_cached(
             "voice": config.voice,
             "request_id": str(segment_id),
         }
-        print(f"[tts_udf] TTS 错误 (seg={segment_id}): {exc}")
+        # 打印失败文本前 200 字便于定位 provider 拒绝原因（cosyvoice InvalidParameter 等）
+        _preview = (text_to_synthesize or "")[:200].replace("\n", "\\n")
+        print(
+            f"[tts_udf] TTS 错误 (seg={segment_id}): {exc} | "
+            f"text_preview={_preview!r} (orig_chars={len(commentary_script)}, "
+            f"adj_chars={len(text_to_synthesize)})"
+        )
         return None
+
+    # Feed adaptive silent-path padding: record this successful synth's
+    # wallclock latency. Only successful calls — errored ones are fast and
+    # would skew the rolling avg downward (defeating the purpose).
+    _record_tts_synth_time(time.perf_counter() - _synth_t0)
 
     # 记录原始时长到负反馈控制器
     if controller is not None and result.audio_bytes:
@@ -661,8 +742,9 @@ def create_synthesize_audio_udf(config: TTSConfig):
     """Build the audio-bytes UDF (compatible with master's signature).
 
     错误处理:
-      - 原始文本为空 → 返回 None
-      - TTS 错误（TTSProviderError）→ 返回 None，错误详情写入 timing 日志
+      - 原始文本为空 → 返回 _silent_wav()，mux 把它 pad 到视频时长
+      - TTS 错误（TTSProviderError）→ 同样返回 _silent_wav()，避免下游 mux 因 None
+        而丢整段视频；错误详情写入 timing 日志
       - 精简后空文本 / 其他异常 → 直接向上传播
     """
     from nv_demo.timing import log_timing as _log_timing
@@ -681,7 +763,9 @@ def create_synthesize_audio_udf(config: TTSConfig):
                      time.perf_counter() - t2, config.timing_log_path or "")
 
         if result is None:
-            # TTS 错误：写入错误日志到 timing
+            # TTS 错误：写入错误日志到 timing，并返回静音 WAV 兜底
+            # —— mux 端的 `audio_bytes is None` 防御会把整段视频丢掉，
+            # 用 _silent_wav() 让视频段照常 sink，只是音轨静音。
             err = _TTS_ERROR_LOG.get(str(segment_id))
             if err:
                 _log_timing(segment_id, "tts_error", 0.0,
@@ -689,7 +773,7 @@ def create_synthesize_audio_udf(config: TTSConfig):
             _log_timing(segment_id, "tts_audio_process", 0.0, config.timing_log_path or "")
             _log_timing(segment_id, "tts_total",
                          time.perf_counter() - t0, config.timing_log_path or "")
-            return None
+            return _silent_wav()
 
         # 返回 TTS 原始音频（截断/拼接/静音填充由 mux_udf 负责）
         _log_timing(segment_id, "tts_audio_process", 0.0, config.timing_log_path or "")
@@ -742,8 +826,9 @@ def create_synthesize_row_udf(config: TTSConfig):
     (e.g. for cues) does not trigger a duplicate TTS request.
 
     错误处理:
-      - 原始文本为空 → 返回 Row(b"", "")
-      - TTS 错误（TTSProviderError）→ 返回 Row(b"", adjusted_text)，错误写入 timing
+      - 原始文本为空 → 返回 Row(_silent_wav(), "")，mux 把它 pad 到视频时长
+      - TTS 错误（TTSProviderError）→ 返回 Row(_silent_wav(), adjusted_text)，
+        避免下游 mux 因 audio_bytes 为空 / None 丢段；错误写入 timing
       - 精简后空文本 / 其他异常 → 直接向上传播
     """
     from pyflink.table import Row as _Row
@@ -752,7 +837,7 @@ def create_synthesize_row_udf(config: TTSConfig):
     @pf.udf(return_dtype=_TTS_ROW_TYPE)
     def synthesize_row_udf(segment_id, commentary_script):
         if not commentary_script:
-            return _Row(b"", "")
+            return _Row(_silent_wav(), "")
 
         t0 = time.perf_counter()
 
@@ -768,7 +853,7 @@ def create_synthesize_row_udf(config: TTSConfig):
             adjusted = result.text_used
 
         if result is None:
-            # TTS 错误：写入错误日志到 timing
+            # TTS 错误：写入错误日志到 timing，返回静音 WAV 兜底防止 mux 丢段
             err = _TTS_ERROR_LOG.get(str(segment_id))
             if err:
                 _log_timing(segment_id, "tts_error", 0.0,
@@ -776,7 +861,7 @@ def create_synthesize_row_udf(config: TTSConfig):
             _log_timing(segment_id, "tts_audio_process", 0.0, config.timing_log_path or "")
             _log_timing(segment_id, "tts_total",
                          time.perf_counter() - t0, config.timing_log_path or "")
-            return _Row(b"", adjusted)
+            return _Row(_silent_wav(), adjusted)
 
         # 返回 TTS 原始音频（截断/拼接/静音填充由 mux_udf 负责）
         _log_timing(segment_id, "tts_audio_process", 0.0, config.timing_log_path or "")
