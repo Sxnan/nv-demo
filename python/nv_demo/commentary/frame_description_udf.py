@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +18,20 @@ from pyflink.table.udf import ScalarFunction
 
 from nv_demo.commentary.event_type_patcher import patch_event_types
 from nv_demo.timing import log_timing
+
+
+# VLM call timeout (seconds). Caps the long-tail of dashscope chat.completions
+# latency — fd p99 is around 12s across 700+ samples, max observed 22s. A 22s
+# fd stretches one segment's pipeline budget far beyond the 10s source rate,
+# which causes downstream backpressure, sink starvation, and the player
+# "画面跳几秒" symptom. On timeout, OpenAI SDK raises APITimeoutError; our
+# call_vlm catches Exception → returns None → fallback "(VLM unavailable)"
+# descriptions emit through the pipeline (segment becomes silent commentary
+# but the video itself flows uninterrupted).
+#
+# Default 12s ≈ p99 of historical fd timing; cuts ~1% of segments. Override
+# via env NV_VLM_TIMEOUT_SEC. Set to 0 or negative to disable timeout.
+_VLM_TIMEOUT_SEC = float(os.getenv("NV_VLM_TIMEOUT_SEC", "12.0"))
 
 _SYSTEM_PROMPT = """\
 你是一位专业的体育视频分析员。
@@ -322,16 +337,46 @@ def describe_frames_batch(
         for b in sub_batches
     ]
 
+    # Build per-call kwargs: inject timeout unless disabled (0 or negative).
+    # We use the OpenAI SDK's `timeout` param — raises APITimeoutError after
+    # the deadline. Falls through our except Exception clause to fallback.
+    create_kwargs = dict(additional_kwargs)
+    if _VLM_TIMEOUT_SEC > 0 and "timeout" not in create_kwargs:
+        create_kwargs["timeout"] = _VLM_TIMEOUT_SEC
+
     def call_vlm(messages):
-        resp = client.chat.completions.create(model=model, messages=messages, **additional_kwargs)
-        return resp.choices[0].message.content
+        # 任何异常（dashscope DataInspectionFailed / 网络错误 / 超时等）都吞掉，
+        # 让本 batch 走 fallback 描述。不能让 VLM 拒绝把整个 UDF eval 炸掉，
+        # 否则 task 重启 → demo_10m 推流时间窗前移 → cascade。
+        try:
+            resp = client.chat.completions.create(
+                model=model, messages=messages, **create_kwargs,
+            )
+            return resp.choices[0].message.content
+        except Exception as exc:
+            print(f"[frame_description_udf] VLM call failed, falling back: {exc!r}")
+            return None
 
     with ThreadPoolExecutor(max_workers=len(sub_batch_messages)) as executor:
         response_texts = list(executor.map(call_vlm, sub_batch_messages))
 
     out: list[dict[str, Any]] = []
     for i, response_text in enumerate(response_texts):
-        out.extend(_parse_descriptions(response_text, sub_batches[i]))
+        if response_text is None:
+            # VLM 拒绝/失败：占位描述，保留 frame_seq/offset_ms，下游 commentary
+            # 看到这种描述会被 verifier 当成低信号短路掉。
+            out.extend([
+                {
+                    "frame_seq": f["frame_seq"],
+                    "offset_ms": f["frame_offset_ms"],
+                    "match_time": None, "score": None, "event_type": None,
+                    "event_confidence": None, "scene_type": None,
+                    "description": "(VLM unavailable for this batch)",
+                }
+                for f in sub_batches[i]
+            ])
+        else:
+            out.extend(_parse_descriptions(response_text, sub_batches[i]))
     return out
 
 
