@@ -1,0 +1,32 @@
+# lookahead_v6_production
+
+Production-recommended commentary SYSTEM_PROMPT (2026-05-14, branch `feat/lookahead-anchor` HEAD `ca9fd8f`).
+
+Live source: `python/nv_demo/commentary/commentary_agent.py` (`SYSTEM_PROMPT`).
+This file is an archival copy for reproducibility.
+
+## Why v6 over v4
+
+v4 was the text-quality optimum (factual 4.816, halluc 7.5%). v6 trades a small amount of text quality (factual 4.749, halluc 8.6%) for a big anchor accuracy gain.
+
+Anchor metric — `|anchor_ms − first event-bearing frame's offset_ms in N|` (the metric that matches what the prompt instructs the LLM to do):
+
+| | Mean | Median | within ±500ms | within ±1s |
+|---|---|---|---|---|
+| v4 | 1908ms | 843ms | 34.8% | 53.0% |
+| **v6** | **1292ms** | **0ms** | **60.2%** | **70.7%** |
+
+The v6 timeline format (`[MM:SS, offset=Nms]`) is the cause: LLM can copy the offset integer directly rather than mentally inverting MM:SS → ms.
+
+vs c5 baseline (old architecture):
+
+| | Factual | Coverage | Halluc | Replay past-tense |
+|---|---|---|---|---|
+| c5 | 4.698 | 3.101 | 10.2% | 0% |
+| **v6** | **4.749** | **3.124** | **8.6%** | **42.9%** |
+
+Net win on every primary metric, plus the new ROLE-aware structured output, lookahead context, and anchor field.
+
+## Iteration history
+
+v1 → v2 → v3 → v4 → v5 → v6. See `docs/superpowers/specs/2026-05-14-lookahead-eval-results.md` for full per-iteration analysis.

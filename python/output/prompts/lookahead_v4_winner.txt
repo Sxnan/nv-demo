@@ -1,0 +1,34 @@
+# lookahead_v4_winner
+
+This is the recommended commentary SYSTEM_PROMPT after 4 iterations of
+the lookahead+anchor architecture eval (2026-05-14 overnight session).
+
+The live prompt lives in `python/nv_demo/commentary/commentary_agent.py`
+as `SYSTEM_PROMPT` — this file is an archival copy for reproducibility.
+
+Metrics (255 eval segments, frame source p3_patched_v4, model qwen3.6-plus):
+
+| Run | Factual | Coverage | Halluc | Replay past-tense |
+|-----|---------|----------|--------|-------------------|
+| c5 baseline (old arch) | 4.698 | 3.101 | 10.2% | 0% |
+| v1 (new arch default)  | 4.714 | 3.181 | 10.6% | 28.6% |
+| v2 (no team-translate, KICKOFF, tighter BUILDUP) | 4.729 | 3.028 | 9.4% | 42.9% |
+| v3 (+ dead_ball mandate, 平淡段 narrow) | 4.773 | 3.209 | 11.4% | 28.6% |
+| **v4 (+ per-sentence self-check, dead_ball anti-fab)** | **4.816** | **3.236** | **7.5%** | 28.6% |
+
+vs c5 baseline: factual +0.118, coverage +0.135, hallucination −2.75pp.
+
+Per-class event recall vs c5:
+- attack:       90.32% → 93.55% (+3.2 pp)
+- dead_ball:    41.01% → 43.88% (+2.9 pp)
+- foul:         80.95% → 85.71% (+4.8 pp)
+- goal:          75% → 75% (unchanged, only 4 in corpus)
+- kickoff:       40% → 20% (−20 pp, only 5 in corpus → noise)
+- substitution:  80% → 80% (unchanged, only 5 in corpus)
+
+Failure mode counts (lower is better):
+- fabricated_event:         6 → 2
+- fabricated_score:        12 → 10
+- fabricated_player_name:   8 → 8 (unchanged)
+- wrong_team_attribution:   8 → 5
+- ungrounded_emotion:       6 → 5
