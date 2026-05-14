@@ -105,7 +105,20 @@ def main():
     cache_hits = 0
     cache_total = 0
 
-    for seg in segments:
+    # Build a lookup of next-segment frame_descriptions for the lookahead-aware
+    # prompt. Pairing is by adjacency in the eval_segments list within the same
+    # half — N+1's frame_descriptions are passed as the "future context" hint
+    # when generating commentary for N, matching the production
+    # LookaheadBuffer's (current, next) pair semantics.
+    def _next_fds(i: int) -> list | None:
+        if i + 1 >= len(segments):
+            return None
+        nxt = segments[i + 1]
+        if nxt.half != segments[i].half:
+            return None
+        return per_segment_frame_data.get(nxt.segment_id, {}).get("result") or None
+
+    for i, seg in enumerate(segments):
         if seg.segment_id not in per_segment_frame_data:
             continue
         frame_descriptions = per_segment_frame_data[seg.segment_id]["result"]
@@ -115,21 +128,34 @@ def main():
         seg_start_ts = _seg_to_iso_ts(seg.half, seg.start_ms)
         seg_end_ts = _seg_to_iso_ts(seg.half, seg.end_ms)
 
+        next_fds = _next_fds(i)
+
+        # Recompute the recommended ROLE here so the cache key matches the
+        # one the runner uses internally (the runner classifies again — same
+        # input, same result).
         from eval.commentary.runner import commentary_cache_key
-        key = commentary_cache_key(model=cfg.model, system_prompt=cfg.system_prompt,
-                                    frame_descriptions=frame_descriptions)
+        from nv_demo.commentary.role_classifier import classify_recommended_role
+        rec_role = classify_recommended_role(frame_descriptions, next_fds or [])
+        key = commentary_cache_key(
+            model=cfg.model, system_prompt=cfg.system_prompt,
+            frame_descriptions=frame_descriptions,
+            next_frame_descriptions=next_fds,
+            recommended_role=rec_role,
+        )
         was_cached = commentary_cache.get(key) is not None
         cache_total += 1
         if was_cached:
             cache_hits += 1
 
-        commentary = generate_commentary(
+        result = generate_commentary(
             client=client, config=cfg,
             frame_descriptions=frame_descriptions,
             segment_start_ts=seg_start_ts, segment_end_ts=seg_end_ts,
             cache=commentary_cache,
+            next_frame_descriptions=next_fds,
             short_circuit=not args.no_short_circuit,
         )
+        commentary_text = result.commentary
 
         gt_events = events_in_segment(seg, bundle.v2)
 
@@ -142,7 +168,7 @@ def main():
             frames=[],
             additional_kwargs={
                 "segment_id": seg.segment_id,
-                "commentary": commentary,
+                "commentary": commentary_text,
                 "fd_hash": fd_hash,
             },
         )
@@ -152,7 +178,7 @@ def main():
         else:
             judgment = judge_commentary(
                 client=client, judge_model=args.judge_model,
-                commentary_text=commentary, frame_descriptions=frame_descriptions,
+                commentary_text=commentary_text, frame_descriptions=frame_descriptions,
                 gt_events=gt_events,
             )
             judge_cache.put(judge_key, [judgment])
@@ -167,7 +193,13 @@ def main():
             "segment_id": seg.segment_id,
             "category": seg.category,
             "gt_events": sorted(gt_events),
-            "commentary": commentary,
+            "commentary": commentary_text,
+            "role": result.role,
+            "anchor_ms": result.anchor_ms,
+            "recommended_role": rec_role,
+            "parse_ok": result.parse_ok,
+            "short_circuited": result.short_circuited,
+            "has_lookahead": next_fds is not None,
             "judgment": judgment,
         })
 
