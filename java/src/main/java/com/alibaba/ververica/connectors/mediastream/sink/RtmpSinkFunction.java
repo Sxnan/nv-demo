@@ -502,6 +502,12 @@ public class RtmpSinkFunction extends RichSinkFunction<RowData> {
             long firstAudioDts = avutil.AV_NOPTS_VALUE;
             long lastVideoDtsOut = globalVideoPts;
             long lastAudioDtsOut = globalAudioPts;
+            // Duration (in output time_base) of the packet that owns lastVideo/AudioDtsOut.
+            // Tracked so the next-segment global PTS can advance by the actual last-frame
+            // duration instead of an arbitrary +1, keeping audio and video continuation in
+            // step. See advanceGlobalPtsAfterSegment + RtmpSinkPtsContinuityTest.
+            long lastVideoDurOut = 0L;
+            long lastAudioDurOut = 0L;
             int videoPkts = 0;
             int audioPkts = 0;
 
@@ -560,9 +566,15 @@ public class RtmpSinkFunction extends RichSinkFunction<RowData> {
 
                 if (pkt.dts() != avutil.AV_NOPTS_VALUE) {
                     if (isVideo) {
-                        lastVideoDtsOut = Math.max(lastVideoDtsOut, pkt.dts());
+                        if (pkt.dts() >= lastVideoDtsOut) {
+                            lastVideoDtsOut = pkt.dts();
+                            lastVideoDurOut = pkt.duration();
+                        }
                     } else {
-                        lastAudioDtsOut = Math.max(lastAudioDtsOut, pkt.dts());
+                        if (pkt.dts() >= lastAudioDtsOut) {
+                            lastAudioDtsOut = pkt.dts();
+                            lastAudioDurOut = pkt.duration();
+                        }
                     }
                 }
 
@@ -612,10 +624,15 @@ public class RtmpSinkFunction extends RichSinkFunction<RowData> {
                 }
             }
 
-            globalVideoPts = lastVideoDtsOut + 1;
-            if (outAudioIdx >= 0) {
-                globalAudioPts = lastAudioDtsOut + 1;
-            }
+            long[] nextGlobalPts =
+                    advanceGlobalPtsAfterSegment(
+                            lastVideoDtsOut,
+                            lastVideoDurOut,
+                            lastAudioDtsOut,
+                            lastAudioDurOut,
+                            outAudioIdx >= 0);
+            globalVideoPts = nextGlobalPts[0];
+            globalAudioPts = nextGlobalPts[1];
 
             LOG.info(
                     "[RtmpSink] Streamed segment: id={}, time_range=[{} -> {}],"
@@ -734,6 +751,40 @@ public class RtmpSinkFunction extends RichSinkFunction<RowData> {
         h = h * 31 + par.sample_rate();
         h = h * 31 + par.format();
         return h;
+    }
+
+    /**
+     * Compute the global PTS that both streams should advance to at a segment boundary.
+     *
+     * <p>The remux sink stitches consecutive segments onto one continuous output timeline. Each
+     * stream's natural advance per segment is the last packet's DTS plus its duration. Updating the
+     * two streams independently lets them drift apart whenever those advances differ — which they
+     * almost always do, because video frame durations and AAC frame durations don't share a common
+     * base in the FLV time_base (1/1000): 25 fps video advances 40 ms/frame exactly, while AAC@24
+     * kHz advances 1024/24 ≈ 42.667 ms/frame and rounds to 43. Independently continuing gives
+     * ~24–27 ms of audio-vs-video drift per segment that accumulates for the lifetime of the job.
+     *
+     * <p>Fix: at every segment boundary, snap both streams to the same point — the later of the two
+     * stream ends. Both audio and video resume from that anchor, so the within-segment offset
+     * re-zeroes each time and the long-run drift is bounded by a single segment's worth of
+     * stream-pair asymmetry, not multiplied by segment count.
+     *
+     * <p>The {@code Math.max(1L, lastDurOut)} guard preserves the original strict-monotonic DTS
+     * property when a demuxer leaves {@code pkt.duration()} unset.
+     */
+    static long[] advanceGlobalPtsAfterSegment(
+            long lastVideoDtsOut,
+            long lastVideoDurOut,
+            long lastAudioDtsOut,
+            long lastAudioDurOut,
+            boolean hasAudio) {
+        long videoEnd = lastVideoDtsOut + Math.max(1L, lastVideoDurOut);
+        long segEnd = videoEnd;
+        if (hasAudio) {
+            long audioEnd = lastAudioDtsOut + Math.max(1L, lastAudioDurOut);
+            segEnd = Math.max(videoEnd, audioEnd);
+        }
+        return new long[] {segEnd, segEnd};
     }
 
     private static String ffErr(int rc) {

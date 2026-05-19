@@ -92,6 +92,8 @@ public class RtmpSinkSmokeTest {
             long firstAd = avutil.AV_NOPTS_VALUE;
             long lastVdOut = globalVideoPts;
             long lastAdOut = globalAudioPts;
+            long lastVdurOut = 0L;
+            long lastAdurOut = 0L;
             int vPkts = 0;
             int aPkts = 0;
 
@@ -138,9 +140,15 @@ public class RtmpSinkSmokeTest {
 
                 if (pkt.dts() != avutil.AV_NOPTS_VALUE) {
                     if (isVideo) {
-                        lastVdOut = Math.max(lastVdOut, pkt.dts());
+                        if (pkt.dts() >= lastVdOut) {
+                            lastVdOut = pkt.dts();
+                            lastVdurOut = pkt.duration();
+                        }
                     } else {
-                        lastAdOut = Math.max(lastAdOut, pkt.dts());
+                        if (pkt.dts() >= lastAdOut) {
+                            lastAdOut = pkt.dts();
+                            lastAdurOut = pkt.duration();
+                        }
                     }
                 }
                 int wrc = avformat.av_interleaved_write_frame(outFmt, pkt);
@@ -153,10 +161,11 @@ public class RtmpSinkSmokeTest {
                 else aPkts++;
             }
 
-            globalVideoPts = lastVdOut + 1;
-            if (outAudioIdx >= 0) {
-                globalAudioPts = lastAdOut + 1;
-            }
+            long[] next =
+                    RtmpSinkFunction.advanceGlobalPtsAfterSegment(
+                            lastVdOut, lastVdurOut, lastAdOut, lastAdurOut, outAudioIdx >= 0);
+            globalVideoPts = next[0];
+            globalAudioPts = next[1];
             System.out.printf("[smoke]   iter=%d v_pkts=%d a_pkts=%d%n", iter, vPkts, aPkts);
             avcodec.av_packet_free(pkt);
         } finally {
